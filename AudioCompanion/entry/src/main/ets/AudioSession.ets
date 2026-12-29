@@ -2,6 +2,7 @@ import { common, wantAgent } from '@kit.AbilityKit'
 import { audio } from '@kit.AudioKit'
 import { backgroundTaskManager } from '@kit.BackgroundTasksKit'
 import { socket } from '@kit.NetworkKit'
+import { connectToMac, Link } from './Link'
 
 export async function recordingRequest(context: common.UIAbilityContext):
   Promise<backgroundTaskManager.ContinuousTaskRequest> {
@@ -22,7 +23,7 @@ export async function recordingRequest(context: common.UIAbilityContext):
 export class AudioSession {
   private context: common.UIAbilityContext
   private report: (message: string, active: boolean) => void
-  private peer: socket.TCPSocket = socket.constructTCPSocketInstance()
+  private peer: socket.TLSSocket = socket.constructTLSSocketInstance()
   private capturer?: audio.AudioCapturer
   private taskId?: number
   private stopped: boolean = false
@@ -35,7 +36,7 @@ export class AudioSession {
     this.report = report
   }
 
-  async start(): Promise<void> {
+  async start(link: Link): Promise<void> {
     this.report('正在连接 Mac…', true)
     let connected = false
     try {
@@ -43,13 +44,13 @@ export class AudioSession {
         this.stop('这台设备不支持系统音频内录。')
         return
       }
-      this.peer.on('close', () => this.stop('Mac 已断开连接。'))
-      this.peer.on('error', () => this.stop('请先在 Mac 上重新点「开启声音」，再开始共享。'))
-      await this.peer.connect({ address: { address: '127.0.0.1', port: 39281 }, timeout: 3000 })
-      connected = true
-      if (this.stopped) {
+      const verified = await connectToMac(this.peer, link, 'audio', () => this.stopped,
+        () => this.stop('Mac 已断开连接。'))
+      if (!verified) {
+        this.stop('无法验证本次连接，请在 Mac 上重新连接。')
         return
       }
+      connected = true
       const capture = await audio.createAudioCapturer({
         streamInfo: {
           samplingRate: audio.AudioSamplingRate.SAMPLE_RATE_48000,
@@ -124,7 +125,7 @@ export class AudioSession {
         return
       }
       this.taskId = task.continuousTaskId
-      await this.peer.send({ data: 'HMA1' })
+      await this.peer.send('HMA1')
       if (!this.stopped) {
         this.streaming = true
         this.report('正在共享。可切换到其他应用，点系统通知返回。', true)
@@ -143,7 +144,7 @@ export class AudioSession {
       while (!this.stopped && this.queue.length > 0) {
         const data = this.queue.shift()
         if (data) {
-          await this.peer.send({ data })
+          await this.peer.send(data)
         }
       }
     } catch (e) {

@@ -23,6 +23,7 @@ xcrun swiftc -swift-version 5 -typecheck Sources/*.swift
 if [[ -n "${DEVECO_CLI_CLT_PATH:-}" ]]; then
     node Tests/AudioSession.cjs
     node Tests/VideoSession.cjs
+    node Tests/Privacy.cjs
 else
     echo "未设置 DEVECO_CLI_CLT_PATH，跳过手机端 ArkTS 音视频会话测试。"
 fi

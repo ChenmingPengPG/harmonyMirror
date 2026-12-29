@@ -111,6 +111,17 @@ void OnState(OH_AVScreenCapture *, OH_AVScreenCaptureStateCode state, void *cont
     }
 }
 
+void OnSelection(OH_AVScreenCapture *, OH_AVScreenCapture_UserSelectionInfo *selection, void *context)
+{
+    // Desktop input is mapped to the whole display. Reject a window or app
+    // selection so a click cannot target something outside the shared view.
+    int32_t type = -1;
+    if (!selection || OH_AVScreenCapture_GetCaptureTypeSelected(selection, &type) != AV_SCREEN_CAPTURE_ERR_OK ||
+        type != 0) {
+        static_cast<Session *>(context)->Finish("仅支持整屏操作，已停止共享。");
+    }
+}
+
 void OnError(OH_AVScreenCapture *, int32_t error, void *context)
 {
     static_cast<Session *>(context)->Finish("系统录屏错误 " + std::to_string(error));
@@ -186,6 +197,7 @@ struct Pipeline {
         video.videoFrameHeight = height;
         video.videoSource = OH_VIDEO_SOURCE_SURFACE_RGBA;
         if (!Check(OH_AVScreenCapture_SetStateCallback(capture, OnState, &session), "注册录屏状态") ||
+            !Check(OH_AVScreenCapture_SetSelectionCallback(capture, OnSelection, &session), "检查共享范围") ||
             !Check(OH_AVScreenCapture_SetErrorCallback(capture, OnError, &session), "注册录屏错误") ||
             !Check(OH_AVScreenCapture_Init(capture, config), "初始化录屏") ||
             !Check(OH_AVScreenCapture_SetMicrophoneEnabled(capture, false), "关闭麦克风") ||
@@ -392,7 +404,10 @@ napi_value Init(napi_env env, napi_value exports)
         {"start", nullptr, Start, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"stop", nullptr, Stop, nullptr, nullptr, nullptr, napi_default, nullptr},
     };
-    napi_add_env_cleanup_hook(env, Cleanup, nullptr);
+    if (napi_add_env_cleanup_hook(env, Cleanup, &active) != napi_ok) {
+        napi_throw_error(env, nullptr, "无法注册录屏退出清理");
+        return nullptr;
+    }
     napi_define_properties(env, exports, 2, methods);
     return exports;
 }

@@ -12,7 +12,7 @@ import companion
 
 TARGET = ("-t", "192.168.1.11:52001")
 QUERY = call(*TARGET, "shell", "bm dump -n " + companion.BUNDLE)
-PRESENT = companion.BUNDLE + ":\n{}"
+PRESENT = companion.BUNDLE + ':\n{"abilities":[{"versionCode":0}],"versionCode":5}'
 MISSING = "error: failed to get information"
 
 
@@ -35,6 +35,22 @@ class CompanionTests(unittest.TestCase):
         hdc = Mock(return_value=PRESENT)
         companion.ensure_installed(hdc, TARGET, self.path)
         self.assertEqual(hdc.call_args_list, [QUERY])
+
+    def test_existing_legacy_or_unknown_version_is_never_overwritten(self):
+        for info in ('{"applicationInfo":{"versionCode":9},"versionCode":4}', '{}', 'broken'):
+            hdc = Mock(return_value=companion.BUNDLE + ":\n" + info)
+            with self.subTest(info=info), self.assertRaisesRegex(RuntimeError, "更新|无法读取"):
+                companion.ensure_installed(hdc, TARGET, self.path)
+            self.assertEqual(hdc.call_args_list, [QUERY])
+
+    def test_legacy_hap_cannot_be_installed_or_embedded(self):
+        for version in (4, None, "5"):
+            self.manifest["app"]["versionCode"] = version
+            self.pack()
+            hdc = Mock(return_value=MISSING)
+            with self.subTest(version=version), self.assertRaisesRegex(RuntimeError, "更新"):
+                companion.ensure_installed(hdc, TARGET, self.path)
+            self.assertEqual(hdc.call_args_list, [QUERY])
 
     def test_missing_package_requests_file_instead_of_installing_anything(self):
         hdc = Mock(return_value=MISSING)

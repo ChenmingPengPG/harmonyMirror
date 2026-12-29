@@ -3,7 +3,8 @@
     "products": [{
       "name": "default",
       "runtimeOS": "HarmonyOS",
-      "compatibleSdkVersion": "26.0.0"
+      "compatibleSdkVersion": "26.0.0",
+      "targetSdkVersion": "26.0.0"
     }],
     "buildModeSet": [{ "name": "debug" }, { "name": "release" }]
   },

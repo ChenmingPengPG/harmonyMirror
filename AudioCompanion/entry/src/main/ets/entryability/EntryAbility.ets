@@ -1,5 +1,6 @@
 import { UIAbility, Want } from '@kit.AbilityKit'
 import { window } from '@kit.ArkUI'
+import { linkFromWant } from '../Link'
 
 export default class EntryAbility extends UIAbility {
   onCreate(want: Want): void {
@@ -11,10 +12,9 @@ export default class EntryAbility extends UIAbility {
   }
 
   private route(want: Want): void {
-    // Only the explicit Mac H.265 connection command requests a system dialog.
-    // Opening the icon or returning from a notification must never start capture.
-    if (want.parameters?.mode === 'hevc') {
-      AppStorage.setOrCreate('screenRequest', Date.now())
+    const link = linkFromWant(want)
+    if (link) {
+      AppStorage.setOrCreate('mirrorLink', link)
     }
   }
 

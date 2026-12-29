@@ -2,13 +2,14 @@ import { common } from '@kit.AbilityKit'
 import { display } from '@kit.ArkUI'
 import { backgroundTaskManager } from '@kit.BackgroundTasksKit'
 import { socket } from '@kit.NetworkKit'
+import { connectToMac, Link } from './Link'
 import hmcast from 'libhmcast.so'
 import { recordingRequest } from './AudioSession'
 
 export class VideoSession {
   private context: common.UIAbilityContext
   private report: (message: string, active: boolean) => void
-  private peer: socket.TCPSocket = socket.constructTCPSocketInstance()
+  private peer: socket.TLSSocket = socket.constructTLSSocketInstance()
   private taskId?: number
   private stopped: boolean = false
   private streaming: boolean = false
@@ -22,13 +23,13 @@ export class VideoSession {
     this.report = report
   }
 
-  async start(): Promise<void> {
+  async start(link: Link): Promise<void> {
     this.report('正在连接 Mac…', true)
     try {
-      this.peer.on('close', () => this.stop('Mac 已断开连接。'))
-      this.peer.on('error', () => this.stop('请先在 Mac 上选择 H.265 并重新连接。'))
-      await this.peer.connect({ address: { address: '127.0.0.1', port: 39282 }, timeout: 3000 })
-      if (this.stopped) {
+      const verified = await connectToMac(this.peer, link, 'hevc', () => this.stopped,
+        () => this.stop('Mac 已断开连接。'))
+      if (!verified) {
+        this.stop('无法验证本次连接，请在 Mac 上重新连接。')
         return
       }
       const screen = display.getDefaultDisplaySync()
@@ -132,7 +133,7 @@ export class VideoSession {
       while (!this.stopped && this.queue.length > 0) {
         const data = this.queue.shift()
         if (data) {
-          await this.peer.send({ data })
+          await this.peer.send(data)
         }
       }
     } catch (e) {

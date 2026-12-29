@@ -1,5 +1,6 @@
 """HDC session for H.264 video or optional companion HEVC and system audio."""
 import argparse
+import base64
 import hashlib
 import os
 from pathlib import Path
@@ -8,9 +9,11 @@ import secrets
 import select
 import signal
 import socket
+import ssl
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 
 RESOURCES = Path(__file__).resolve().parent
@@ -162,14 +165,75 @@ def stream(port, timeout=10):
                 process.terminate()
 
 
-def receive_hevc(client, timeout):
+def tls_server():
+    # Trust is scoped to a single HDC launch. Never install a system CA.
+    config = b"""[req]
+distinguished_name=dn
+prompt=no
+x509_extensions=extensions
+[dn]
+CN=localhost
+[extensions]
+basicConstraints=critical,CA:TRUE
+keyUsage=critical,digitalSignature,keyCertSign
+extendedKeyUsage=serverAuth
+subjectAltName=IP:127.0.0.1,DNS:localhost
+subjectKeyIdentifier=hash
+authorityKeyIdentifier=keyid:always
+"""
+    try:
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.minimum_version = ssl.TLSVersion.TLSv1_2
+        with tempfile.TemporaryDirectory() as directory:
+            key = Path(directory) / "key.pem"
+            cert = Path(directory) / "cert.pem"
+            key.touch(mode=0o600)
+            subprocess.run([
+                "/usr/bin/openssl", "req", "-batch", "-x509", "-nodes", "-newkey", "ec",
+                "-pkeyopt", "ec_paramgen_curve:prime256v1", "-pkeyopt", "ec_param_enc:named_curve",
+                "-keyout", key, "-out", cert, "-days", "1", "-sha256", "-config", "/dev/stdin"
+            ], input=config, capture_output=True, check=True, timeout=5)
+            der = ssl.PEM_cert_to_DER_cert(cert.read_text(encoding="ascii"))
+            context.load_cert_chain(cert, key)
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        raise RuntimeError("无法创建临时投屏证书，请检查 Mac 系统工具。") from exc
+    return context, base64.b64encode(der).decode("ascii")
+
+
+def tls_io(client, deadline, operation, *args):
+    # Always try TLS first: decrypted bytes may be pending with no readable fd.
+    # A partial TLS record must not block cancellation via the Mac lifetime pipe.
+    while not cancelled():
+        if deadline is not None and time.monotonic() >= deadline:
+            raise RuntimeError("连接超时，请在手机上确认共享。")
+        try:
+            data = operation(*args)
+            if data == b"":
+                raise RuntimeError("设备数据流已断开。")
+            return data
+        except ssl.SSLWantReadError:
+            select.select([0, client], [], [], 0.2)
+        except ssl.SSLWantWriteError:
+            select.select([0], [client], [], 0.2)
+        except ConnectionResetError as exc:
+            raise RuntimeError("设备数据流已断开。") from exc
+    raise BrokenPipeError()
+
+
+def read_exact(client, deadline, size):
+    data = bytearray()
+    while len(data) < size:
+        data.extend(tls_io(client, deadline, client.recv, size - len(data)))
+    return data
+
+
+def receive_hevc(client, deadline):
     pending = bytearray()
     initial = True
-    ready = False
     # Only a VCL NAL (type 0..31) carries picture data. VPS/SPS/PPS may arrive alone.
     picture = re.compile(rb"\x00\x00\x01[\x00-\x3f]")
-    for block in chunks(client, timeout, lambda: ready):
-        pending.extend(block)
+    while not stopping:
+        pending.extend(tls_io(client, deadline, client.recv, 256 * 1024))
         while len(pending) >= 4:
             if pending.startswith(b"HMV1"):
                 if len(pending) < 12:
@@ -192,64 +256,66 @@ def receive_hevc(client, timeout):
             if not pending.startswith((b"\x00\x00\x01", b"\x00\x00\x00\x01"), 4, end):
                 raise RuntimeError("H.265 数据格式无效。")
             output(pending[:end])
-            if not ready and picture.search(pending, 4, end):
-                ready = True
+            if deadline is not None and picture.search(pending, 4, end):
+                deadline = None
             del pending[:end]
 
 
 def companion(serial, package, hevc):
     # An opt-in, local-only reverse tunnel. The phone starts capture after consent.
     target = ("-t", serial)
-    if package is not None:
-        if cancelled():
-            return
-        ensure_installed(hdc, target, package)
-        if cancelled():
-            return
+    if cancelled():
+        return
+    ensure_installed(hdc, target, package)
+    if cancelled():
+        return
+    context, cert = tls_server()
+    nonce = secrets.token_hex(16)
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
         listener.listen(1)
-        port, label = (39282, "H.265") if hevc else (39281, "音频")
+        port = 49152 + secrets.randbelow(16384)
+        mode, label = ("hevc", "H.265") if hevc else ("audio", "音频")
         phone, mac = f"tcp:{port}", f"tcp:{listener.getsockname()[1]}"
         if "result:OK" not in hdc(*target, "rport", phone, mac):
             raise RuntimeError(f"无法建立{label}通道，请检查手机和 {port} 端口是否可用。")
         try:
-            if package is not None:
-                mode = " --ps mode hevc" if hevc else ""
-                reply = hdc(*target, "shell", f"aa start -a EntryAbility -b {BUNDLE}{mode}")
-                if "success" not in reply.lower():
-                    raise RuntimeError("无法启动「投屏助手」，请在手机检查安装与授权。")
+            if cancelled():
+                return
+            deadline = time.monotonic() + 120
+            command = (f"aa start -a EntryAbility -b {BUNDLE} --ps mode {mode} --pi port {port} "
+                       f"--ps cert {cert} --ps nonce {nonce}")
+            if "success" not in hdc(*target, "shell", command).lower():
+                raise RuntimeError("无法启动「PCM投屏助手」，请在手机检查安装与授权。")
             output((serial + "\n").encode() if hevc else b"READY\n")
-            deadline = time.monotonic() + 120 if hevc else None
             while not stopping:
                 ready, _, _ = select.select([0, listener], [], [], 0.3)
                 if 0 in ready and not os.read(0, 1):
                     return
-                if hevc and time.monotonic() >= deadline:
-                    raise RuntimeError("H.265 连接超时，请在手机上确认共享屏幕。")
+                if time.monotonic() >= deadline:
+                    raise RuntimeError(f"{label}连接超时，请在手机上确认共享。")
                 if listener not in ready:
                     continue
-                with listener.accept()[0] as client:
+                with listener.accept()[0] as peer, context.wrap_socket(
+                        peer, server_side=True, do_handshake_on_connect=False) as client:
+                    client.setblocking(False)
+                    tls_io(client, deadline, client.do_handshake)
+                    if not secrets.compare_digest(read_exact(client, deadline, 32), nonce.encode("ascii")):
+                        raise RuntimeError("投屏助手身份验证失败，请重新连接。")
                     if hevc:
-                        return receive_hevc(client, deadline - time.monotonic())
-                    header = bytearray()
-                    for block in chunks(client, 120, lambda: len(header) == 4):
-                        if len(header) < 4:
-                            need = 4 - len(header)
-                            header.extend(block[:need])
-                            block = block[need:]
-                            if len(header) < 4:
-                                continue
-                            if header != b"HMA1":
-                                raise RuntimeError("音频助手协议不匹配。")
-                        if block:
-                            output(block)
+                        return receive_hevc(client, deadline)
+                    if read_exact(client, deadline, 4) != b"HMA1":
+                        raise RuntimeError("音频助手协议不匹配。")
+                    while not stopping:
+                        output(tls_io(client, None, client.recv, 256 * 1024))
                     return
+        except ssl.SSLError as exc:
+            raise RuntimeError("投屏助手安全连接失败，请检查设备时间和助手版本。") from exc
         finally:
             hdc(*target, "fport", "rm", phone, mac)
 
 
-def audio(serial, package=None):
+def audio(serial, package=RESOURCES / "AudioCompanion.hap"):
     companion(serial, package, hevc=False)
 
 

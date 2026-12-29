@@ -78,9 +78,16 @@ cp Resources/Preview.icns Sources/bridge.py Sources/connection.py Sources/compan
 xcrun swiftc -O -swift-version 5 -target "$arch-apple-macosx13.0" Sources/*.swift -o "$contents/MacOS/HarmonyMirror"
 cp AudioCompanion/README.md "$contents/Resources/音频安装说明.txt"
 hap="${HM_AUDIO_HAP:-$PWD/AudioCompanion/entry/build/default/outputs/default/entry-default-signed.hap}"
-if [[ -n "${HM_AUDIO_HAP:-}" || -f "$hap" || -f "$target/Contents/Resources/AudioCompanion.hap" ]]; then
-    if [[ -z "${HM_AUDIO_HAP:-}" && ! -f "$hap" ]]; then hap="$target/Contents/Resources/AudioCompanion.hap"; fi
+if [[ -n "${HM_AUDIO_HAP:-}" || -f "$hap" ]]; then
     /usr/bin/python3 -IB Sources/companion.py "$hap"
+elif [[ -f "$target/Contents/Resources/AudioCompanion.hap" ]]; then
+    hap="$target/Contents/Resources/AudioCompanion.hap"
+    if ! /usr/bin/python3 -IB Sources/companion.py "$hap"; then
+        echo "未复用不兼容的旧助手。H.264 可直接使用，声音和 H.265 需要新版 PCM投屏助手。" >&2
+        hap=""
+    fi
+fi
+if [[ -f "$hap" ]]; then
     cp "$hap" "$contents/Resources/AudioCompanion.hap"
     echo "已附带投屏助手，将在首次使用 H.265 或声音时通过 HDC 安装。"
 fi

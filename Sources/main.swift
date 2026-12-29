@@ -80,8 +80,8 @@ final class Mirror: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
         _ = button("录屏", "record.circle", #selector(toggleRecording), record)
         _ = button("连接", "arrow.clockwise", #selector(connectDevice), connect)
         _ = button("写入手机", "arrow.up.circle", #selector(writeText), writeButton)
-        record.toolTip = "保存到 Mac 的「影片」文件夹。需要声音时，请先连接手机端「投屏助手」。"
-        audioButton.toolTip = "首次使用会通过 HDC 安装已签名的「投屏助手」，需在手机上确认共享系统声音。"
+        record.toolTip = "保存到 Mac 的「影片」文件夹。需要声音时，请先连接手机端「PCM投屏助手」。"
+        audioButton.toolTip = "首次使用会通过 HDC 安装已签名的「PCM投屏助手」，需在手机上确认共享系统声音。"
         status.font = .systemFont(ofSize: 12, weight: .medium)
         status.lineBreakMode = .byTruncatingMiddle
         status.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
@@ -370,7 +370,7 @@ final class Mirror: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
                 guard Bridge.line(input) == "READY" else { return }
                 DispatchQueue.main.async {
                     if !session.stopping {
-                        self.info("请在手机「投屏助手」点击「开始共享声音」并授权。")
+                        self.info("请在手机「PCM投屏助手」点击「开始共享声音」并授权。")
                     }
                 }
                 Bridge.audioFrames(input) { [self] data, now in
@@ -417,8 +417,8 @@ final class Mirror: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
 
     private func choosePackage(forVideo: Bool) {
         let alert = NSAlert()
-        alert.messageText = forVideo ? "H.265 投屏需要「投屏助手」" : "首次开启声音需要「投屏助手」"
-        alert.informativeText = "当前 Mac 安装包未附带手机端助手。选择为这台手机签名的 HAP 后，将通过 HDC 自动安装并打开。请仅使用可信来源。取消后仍可用 H.264 无声投屏和录屏。"
+        alert.messageText = forVideo ? "H.265 投屏需要「PCM投屏助手」" : "首次开启声音需要「PCM投屏助手」"
+        alert.informativeText = "需要在手机上安装「PCM投屏助手」1.3.0 或以上版本。已安装请确认版本并重新连接。开发者也可选取为该手机签名的 HAP。取消后仍可使用 H.264 无声投屏和录屏。"
         alert.addButton(withTitle: "选择签名 HAP…")
         alert.addButton(withTitle: "安装说明")
         alert.addButton(withTitle: "取消")

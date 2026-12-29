@@ -1,9 +1,15 @@
-"""Install the selected, device-signed audio companion only on explicit audio use."""
+"""Check the secure companion on explicit HEVC or audio use."""
 import json
 from pathlib import Path
 import zipfile
 
 BUNDLE = "dev.harmonymirror.audio"
+MIN_VERSION = 5
+
+
+def require_secure_version(version):
+    if type(version) is not int or version < MIN_VERSION:
+        raise RuntimeError("请更新手机上的「PCM投屏助手」或选择新版签名 HAP，旧版不支持安全连接。")
 
 
 def check_package(path):
@@ -21,12 +27,22 @@ def check_package(path):
                 or permissions != {"ohos.permission.INTERNET", "ohos.permission.KEEP_BACKGROUND_RUNNING"}):
             raise ValueError()
     except (OSError, ValueError, AttributeError, TypeError, KeyError, zipfile.BadZipFile, RuntimeError) as exc:
-        raise RuntimeError("请选择本项目为手机签名的「投屏助手」HAP，包名、入口或权限不符。") from exc
+        raise RuntimeError("请选择本项目为手机签名的「PCM投屏助手」HAP，包名、入口或权限不符。") from exc
+    require_secure_version(meta["app"].get("versionCode"))
 
 
 def ensure_installed(hdc, target, path):
     def installed():
-        return hdc(*target, "shell", f"bm dump -n {BUNDLE}").startswith(BUNDLE + ":")
+        reply = hdc(*target, "shell", f"bm dump -n {BUNDLE}")
+        if not reply.startswith(BUNDLE + ":"):
+            return False
+        try:
+            info = json.loads(reply.partition(":")[2])
+        except ValueError as exc:
+            raise RuntimeError("无法读取手机上的「PCM投屏助手」版本，请检查调试连接。") from exc
+        # Nested components also have versionCode fields, often zero.
+        require_secure_version(info.get("versionCode") if isinstance(info, dict) else None)
+        return True
 
     if installed():
         return
