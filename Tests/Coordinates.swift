@@ -30,6 +30,12 @@ struct Coordinates {
         precondition(point(249, 300) == nil && point(551, 300) == nil, "竖屏左右黑边不可点击")
         precondition(point(400, 300) == NSPoint(x: 800, y: 1600), "旋转后应更新真机中心坐标")
         precondition(point(325, 450) == NSPoint(x: 400, y: 800), "竖屏坐标应扣除左侧黑边")
+        view.frameImage = image(1920, 960)
+        view.phoneSize = CGSize(width: 3200, height: 1600)
+        precondition(point(400, 300) == NSPoint(x: 1600, y: 800), "降采样后仍应按手机原始尺寸点击")
+        view.phoneSize = CGSize(width: 1600, height: 3200)
+        precondition(point(299, 300) == nil && point(501, 300) == nil, "编码画布内的旋转黑边不可点击")
+        precondition(point(350, 400) == NSPoint(x: 400, y: 800), "编码画布中的触摸需映射到旋转后的手机")
         print("通过横竖屏坐标、纵轴方向、黑边与边界检查")
     }
 }

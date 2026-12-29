@@ -45,7 +45,12 @@ struct RecorderTests {
         precondition(video.count == 1 && audio.count == 1, "应保存一个视频轨和一个音频轨")
         let videoInfo = try await video[0].load(.formatDescriptions)
         let audioInfo = try await audio[0].load(.formatDescriptions)
-        precondition(videoInfo.first?.mediaSubType == .h264, "视频应编码为 H.264")
+        #if arch(arm64)
+        precondition(videoInfo.first?.mediaSubType == .hevc, "Apple 芯片上应默认录制 HEVC")
+        #else
+        precondition(videoInfo.first?.mediaSubType == .hevc || videoInfo.first?.mediaSubType == .h264,
+                     "不支持 HEVC 的 Mac 应回退到 H.264")
+        #endif
         precondition(audioInfo.first?.mediaSubType.rawValue == kAudioFormatMPEG4AAC, "音频应编码为 AAC")
         let format = CMAudioFormatDescriptionGetStreamBasicDescription(audioInfo[0])!.pointee
         precondition(format.mSampleRate == 48000 && format.mChannelsPerFrame == 2, "应保留 48 kHz 立体声")
@@ -82,14 +87,17 @@ struct RecorderTests {
         } catch CocoaError.fileWriteFileExists {}
 
         let stillURL = folder.appendingPathComponent("still.mp4")
-        let still = try Recorder(url: stillURL, audio: false)
+        let still = try Recorder(url: stillURL, audio: false, hevc: false)
         let tenSecondsAgo = CMClockGetTime(CMClockGetHostTimeClock()) - CMTime(value: 10, timescale: 1)
         try still.video(whiteFrame(180, 320), at: tenSecondsAgo)
         try await finish(still)
         let staticAsset = AVURLAsset(url: stillURL)
+        let stillVideo = try await staticAsset.loadTracks(withMediaType: .video)
+        let stillInfo = try await stillVideo[0].load(.formatDescriptions)
+        precondition(stillInfo.first?.mediaSubType == .h264, "关闭 HEVC 时应保留 H.264 兼容录制")
         let silent = try await staticAsset.loadTracks(withMediaType: .audio)
         let length = try await staticAsset.load(.duration)
         precondition(silent.isEmpty && length.seconds >= 9.9, "静帧断开时应保留实际时长且不带音轨")
-        print("通过 MP4 音视频、旋转黑边、静帧收尾与文件保护检查")
+        print("通过 HEVC / H.264 MP4 音视频、旋转黑边、静帧收尾与文件保护检查")
     }
 }

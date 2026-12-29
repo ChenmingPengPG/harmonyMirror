@@ -55,13 +55,45 @@ final class Bridge {
         return ""
     }
 
-    static func frames(_ input: FileHandle, receive: (String, CVPixelBuffer, CGImage, CMTime) -> Void) throws {
+    // Starting a high-resolution encoder can occupy the main thread for several
+    // audio packets. Timestamp them on arrival, with at most 320 ms in flight.
+    static func audioFrames(_ input: FileHandle, receive: @escaping (Data, CMTime) -> Void) {
+        let slots = DispatchSemaphore(value: 16)
+        while true {
+            let data = input.readData(ofLength: 3840) // 20 ms, 48 kHz, stereo Int16
+            guard data.count == 3840 else { break }
+            let time = CMClockGetTime(CMClockGetHostTimeClock())
+            slots.wait()
+            DispatchQueue.main.async {
+                defer { slots.signal() }
+                receive(data, time)
+            }
+        }
+    }
+
+    static func frames(_ input: FileHandle, hevc: Bool,
+                       receive: (String, CVPixelBuffer, CGImage, CMTime, CGSize?) -> Void) throws {
         let serial = line(input)
         guard !serial.isEmpty else { return }
-        let decoder = H264Decoder()
+        let decoder = H264Decoder(hevc: hevc)
+        func readSize() throws -> CGSize? {
+            let dimensions = input.readData(ofLength: 8)
+            if dimensions.isEmpty { return nil }
+            guard dimensions.count == 8 else { throw CocoaError(.fileReadCorruptFile) }
+            let w = dimensions.prefix(4).reduce(0) { $0 * 256 + Int($1) }
+            let h = dimensions.suffix(4).reduce(0) { $0 * 256 + Int($1) }
+            guard (1...16384).contains(w), (1...16384).contains(h) else { throw CocoaError(.fileReadCorruptFile) }
+            return CGSize(width: w, height: h)
+        }
+        var phoneSize = hevc ? try readSize() : nil
+        if hevc && phoneSize == nil { return } // Forward the bridge error on authorization timeout.
         while true {
             let header = input.readData(ofLength: 4)
             if header.isEmpty { return }
+            if hevc && header == Data("HMV1".utf8) {
+                phoneSize = try readSize()
+                continue
+            }
             let size = header.reduce(0) { $0 * 256 + Int($1) }
             guard header.count == 4, (1...16_777_216).contains(size) else { throw CocoaError(.fileReadCorruptFile) }
             let data = input.readData(ofLength: size)
@@ -72,7 +104,7 @@ final class Bridge {
                 var output: CGImage?
                 let status = VTCreateCGImageFromCVPixelBuffer(pixel, options: nil, imageOut: &output)
                 guard status == noErr, let image = output else { throw CocoaError(.fileReadCorruptFile) }
-                receive(serial, pixel, image, time)
+                receive(serial, pixel, image, time, phoneSize)
             }
         }
     }

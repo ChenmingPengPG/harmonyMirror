@@ -9,6 +9,9 @@ final class Mirror: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
     private let notice = NSTextField(wrappingLabelWithString: "")
     private let transport = NSSegmentedControl(labels: ["USB", "Wi-Fi"], trackingMode: .selectOne,
                                                target: nil, action: nil)
+    private let codec = NSSegmentedControl(labels: ["H.264", "H.265"], trackingMode: .selectOne,
+                                           target: nil, action: nil)
+    private var streamHEVC = false
     private let address = NSTextField()
     private let connect = NSButton()
     private let audioButton = NSButton()
@@ -54,7 +57,7 @@ final class Mirror: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
                           backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         window.title = "鸿蒙投屏"
-        window.minSize = NSSize(width: 600, height: 420)
+        window.minSize = NSSize(width: 750, height: 420)
         window.center()
         let content = window.contentView!
         func button(_ title: String, _ icon: String, _ action: Selector, _ b: NSButton = NSButton()) -> NSButton {
@@ -77,8 +80,8 @@ final class Mirror: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
         _ = button("录屏", "record.circle", #selector(toggleRecording), record)
         _ = button("连接", "arrow.clockwise", #selector(connectDevice), connect)
         _ = button("写入手机", "arrow.up.circle", #selector(writeText), writeButton)
-        record.toolTip = "保存到 Mac 的「影片」文件夹。需要声音时，请先连接手机端「投屏音频」。"
-        audioButton.toolTip = "首次开启将通过 HDC 安装已签名的「投屏音频」，需在手机上确认共享系统声音。"
+        record.toolTip = "保存到 Mac 的「影片」文件夹。需要声音时，请先连接手机端「投屏助手」。"
+        audioButton.toolTip = "首次使用会通过 HDC 安装已签名的「投屏助手」，需在手机上确认共享系统声音。"
         status.font = .systemFont(ofSize: 12, weight: .medium)
         status.lineBreakMode = .byTruncatingMiddle
         status.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
@@ -86,6 +89,10 @@ final class Mirror: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
         notice.textColor = .white
         notice.font = .systemFont(ofSize: 15, weight: .medium)
         notice.maximumNumberOfLines = 5
+        codec.selectedSegment = UserDefaults.standard.bool(forKey: "hevc") ? 1 : 0
+        codec.target = self
+        codec.action = #selector(changeCodec)
+        codec.toolTip = "选择后点「重新连接」。H.264 可直接投屏，H.265 需要投屏助手和手机录屏授权。"
         transport.selectedSegment = 0
         transport.target = self
         transport.action = #selector(changeTransport)
@@ -126,7 +133,7 @@ final class Mirror: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
         }
 
         let top = NSStackView()
-        top.setViews([transport, address, connect], in: .leading)
+        top.setViews([transport, address, codec, connect], in: .leading)
         top.setViews([audioButton, record], in: .trailing)
         let tools = NSStackView()
         tools.setViews([back, home], in: .leading)
@@ -190,10 +197,12 @@ final class Mirror: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
         record.isEnabled = active && !finalizing && (audio == nil || monitor != nil || recorder != nil)
         record.title = finalizing ? "保存中…" : (recorder == nil ? "录屏" : "停止录屏")
         record.bezelColor = recorder == nil ? nil : .systemRed
-        connect.title = video == nil ? "连接" : "重新连接"
-        connect.isEnabled = !busy && !quitting && !reconnect && ((video == nil && audio == nil) || active)
-        transport.isEnabled = connect.isEnabled
-        address.isEnabled = connect.isEnabled
+        let waiting = video != nil && !active && video?.stopping == false
+        connect.title = waiting ? "取消连接" : (video == nil ? "连接" : "重新连接")
+        connect.isEnabled = !busy && !quitting && !reconnect && ((video == nil && audio == nil) || active || waiting)
+        transport.isEnabled = connect.isEnabled && !waiting
+        codec.isEnabled = transport.isEnabled
+        address.isEnabled = transport.isEnabled
         direct.isEditable = active
         composer.isEnabled = active
         writeButton.isEnabled = active && !writing
@@ -203,7 +212,19 @@ final class Mirror: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
     private func connected() {
         let kind = serial.contains(":") ? "Wi-Fi" : "USB"
         let audioState = monitor != nil ? " · 声音已连接" : ""
-        info("\(kind) · H.264\(audioState)", .systemGreen)
+        let format = streamHEVC ? "H.265" : "H.264"
+        info("\(kind) · \(format)\(audioState)", .systemGreen)
+    }
+
+    @objc private func changeCodec() {
+        if active && streamHEVC != (codec.selectedSegment == 1) {
+            info("当前 \(streamHEVC ? "H.265" : "H.264") · 点「重新连接」切换编码")
+        } else if active {
+            connected()
+        } else {
+            info(codec.selectedSegment == 1 ? "H.265 需要投屏助手，请连接后在手机确认共享画面。" :
+                 "请点击「连接」开始 H.264 投屏。")
+        }
     }
 
     @objc private func changeTransport() {
@@ -217,6 +238,16 @@ final class Mirror: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
     }
 
     @objc private func connectDevice() {
+        if let session = video, !active, !session.stopping, !reconnect {
+            session.stop()
+            refresh()
+            info("已取消连接。")
+            return
+        }
+        openVideo()
+    }
+
+    private func openVideo(package: URL? = nil) {
         guard recorder == nil, !finalizing, !quitting, !reconnect, connect.isEnabled else { return }
         if transport.selectedSegment == 1 && address.stringValue.trimmingCharacters(in: .whitespaces).isEmpty {
             info("请填写手机无线调试地址，例如 192.168.1.23:45678。", .systemOrange)
@@ -230,18 +261,26 @@ final class Mirror: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
         }
         let session = Bridge()
         video = session
+        let hevc = codec.selectedSegment == 1
+        streamHEVC = hevc
         refresh()
         let wireless = transport.selectedSegment == 1
-        info(wireless ? "正在连接 Wi-Fi…" : "正在连接 USB 设备…")
+        var args = hevc ? ["--hevc"] : []
+        if wireless { args.append(address.stringValue) }
+        if let package = package, hevc { args += ["--hap", package.path] }
+        info(hevc ? "正在连接 H.265，请在手机系统弹窗中确认共享整个屏幕。" :
+             (wireless ? "正在连接 Wi-Fi…" : "正在连接 USB 设备…"))
         do {
-            try session.start(wireless ? [address.stringValue] : [], read: { [self] input in
-                try Bridge.frames(input) { device, frame, image, time in
+            try session.start(args, read: { [self] input in
+                try Bridge.frames(input, hevc: hevc) { device, frame, image, time, size in
                     DispatchQueue.main.sync {
                         guard !session.stopping, !self.quitting, !self.reconnect, session === self.video else { return }
                         let first = self.pixel == nil
+                        self.screen.phoneSize = size
                         self.pixel = frame
                         self.screen.frameImage = image
                         if first {
+                            UserDefaults.standard.set(hevc, forKey: "hevc")
                             self.serial = device
                             self.refresh()
                             self.connected()
@@ -256,12 +295,17 @@ final class Mirror: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
                 video = nil
                 clearSession()
                 if !session.stopping && !quitting && !reconnect {
-                    info(error.isEmpty ? "投屏已断开，请重新连接。" : error, .systemOrange)
+                    if hevc && error == "AUDIO_APP_REQUIRED" {
+                        info("H.265 需要投屏助手，也可选择 H.264 直接连接。")
+                        choosePackage(forVideo: true)
+                    } else {
+                        info(error.isEmpty ? "投屏已断开，请重新连接。" : error, .systemOrange)
+                    }
                 }
                 afterStop()
             })
             // A valid SPS header alone does not mean the decoder produced a picture.
-            DispatchQueue.main.asyncAfter(deadline: .now() + 30) { [weak self, weak session] in
+            DispatchQueue.main.asyncAfter(deadline: .now() + (hevc ? 130 : 30)) { [weak self, weak session] in
                 guard let self = self, let session = session, session === self.video,
                       !session.stopping, self.pixel == nil else { return }
                 session.stop()
@@ -280,6 +324,7 @@ final class Mirror: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
         writing = false
         pixel = nil
         screen.frameImage = nil
+        screen.phoneSize = nil
         serial = ""
         if recorder != nil { finishRecording() }
         audio?.stop()
@@ -315,8 +360,9 @@ final class Mirror: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
         guard active, recorder == nil, audio == nil else { return }
         let session = Bridge()
         audio = session
+        var playbackFailed = false
         refresh()
-        info("正在检查并安装音频助手…")
+        info("正在检查并安装投屏助手…")
         do {
             var arguments = ["--audio", serial]
             if let package = package { arguments.append(package.path) }
@@ -324,16 +370,12 @@ final class Mirror: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
                 guard Bridge.line(input) == "READY" else { return }
                 DispatchQueue.main.async {
                     if !session.stopping {
-                        self.info("请在手机「投屏音频」点击「开始共享」并授权。")
+                        self.info("请在手机「投屏助手」点击「开始共享声音」并授权。")
                     }
                 }
-                while true {
-                    // 20 ms of 48 kHz signed 16-bit stereo per block.
-                    let data = input.readData(ofLength: 3840)
-                    guard data.count == 3840 else { break }
-                    let now = CMClockGetTime(CMClockGetHostTimeClock())
-                    try DispatchQueue.main.sync {
-                        guard session === self.audio, !session.stopping, self.active else { return }
+                Bridge.audioFrames(input) { [self] data, now in
+                    guard session === self.audio, !session.stopping, self.active else { return }
+                    do {
                         if self.monitor == nil {
                             self.monitor = try AudioMonitor()
                             self.refresh()
@@ -343,6 +385,9 @@ final class Mirror: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
                             do { try self.recorder?.audio(data, at: time) }
                             catch { self.recordingError(error) }
                         }
+                    } catch {
+                        playbackFailed = true
+                        session.stop()
                     }
                 }
             }, ended: { [self] error in
@@ -352,10 +397,11 @@ final class Mirror: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
                 if recorder != nil { finishRecording() }
                 if reconnect || quitting { video?.stop() }
                 else if active {
-                    if session.stopping { connected() }
+                    if playbackFailed { info("无法播放手机声音，请检查 Mac 输出设备。", .systemOrange) }
+                    else if session.stopping { connected() }
                     else if error == "AUDIO_APP_REQUIRED" {
                         connected()
-                        chooseAudioPackage()
+                        choosePackage(forVideo: false)
                     }
                     else { info(error.isEmpty ? "手机音频已断开。" : "音频：\(error)", .systemOrange) }
                 }
@@ -369,10 +415,10 @@ final class Mirror: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
         }
     }
 
-    private func chooseAudioPackage() {
+    private func choosePackage(forVideo: Bool) {
         let alert = NSAlert()
-        alert.messageText = "首次开启声音需要「投屏音频」"
-        alert.informativeText = "当前 Mac 安装包未附带手机端助手。选择为这台手机签名的 HAP 后，将通过 HDC 自动安装并打开。请仅使用可信来源。取消后仍可无声投屏和录屏。"
+        alert.messageText = forVideo ? "H.265 投屏需要「投屏助手」" : "首次开启声音需要「投屏助手」"
+        alert.informativeText = "当前 Mac 安装包未附带手机端助手。选择为这台手机签名的 HAP 后，将通过 HDC 自动安装并打开。请仅使用可信来源。取消后仍可用 H.264 无声投屏和录屏。"
         alert.addButton(withTitle: "选择签名 HAP…")
         alert.addButton(withTitle: "安装说明")
         alert.addButton(withTitle: "取消")
@@ -384,7 +430,8 @@ final class Mirror: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
                 panel.prompt = "安装到手机"
                 panel.beginSheetModal(for: window) { result in
                     if result == .OK, let url = panel.url, source === self.video {
-                        self.startAudio(package: url)
+                        if forVideo { self.openVideo(package: url) }
+                        else { self.startAudio(package: url) }
                     }
                 }
             } else if response == .alertSecondButtonReturn,
@@ -403,12 +450,13 @@ final class Mirror: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
             let date = DateFormatter()
             date.dateFormat = "yyyyMMdd-HHmmss-SSS"
             let url = dir.appendingPathComponent("鸿蒙投屏-\(date.string(from: Date())).mp4")
-            let writer = try Recorder(url: url, audio: monitor != nil)
+            let writer = try Recorder(url: url, audio: monitor != nil, hevc: streamHEVC)
             try writer.video(current, at: CMClockGetTime(CMClockGetHostTimeClock()))
             recordingURL = url
             recorder = writer
             refresh()
-            info(monitor == nil ? "正在录屏 · 无声" : "正在录屏 · 含系统声音", .systemRed)
+            let track = writer.writingHEVC ? "H.265" : "H.264"
+            info("正在录屏 · \(track) · \(monitor == nil ? "无声" : "含系统声音")", .systemRed)
         } catch { recordingError(error) }
     }
 

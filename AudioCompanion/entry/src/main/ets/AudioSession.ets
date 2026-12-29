@@ -3,6 +3,22 @@ import { audio } from '@kit.AudioKit'
 import { backgroundTaskManager } from '@kit.BackgroundTasksKit'
 import { socket } from '@kit.NetworkKit'
 
+export async function recordingRequest(context: common.UIAbilityContext):
+  Promise<backgroundTaskManager.ContinuousTaskRequest> {
+  const request = new backgroundTaskManager.ContinuousTaskRequest()
+  request.backgroundTaskModes = [backgroundTaskManager.BackgroundTaskMode.MODE_AUDIO_RECORDING]
+  // audioRecording requires the generic notification. Audio-specific submodes
+  // belong to MODE_AV_PLAYBACK_AND_RECORD and are rejected with this mode.
+  request.backgroundTaskSubmodes = [backgroundTaskManager.BackgroundTaskSubmode.SUBMODE_NORMAL_NOTIFICATION]
+  request.wantAgent = await wantAgent.getWantAgent({
+    wants: [{ bundleName: context.abilityInfo.bundleName, abilityName: context.abilityInfo.name }],
+    operationType: wantAgent.OperationType.START_ABILITY,
+    requestCode: 1,
+    wantAgentFlags: [wantAgent.WantAgentFlags.UPDATE_PRESENT_FLAG]
+  })
+  return request
+}
+
 export class AudioSession {
   private context: common.UIAbilityContext
   private report: (message: string, active: boolean) => void
@@ -21,14 +37,16 @@ export class AudioSession {
 
   async start(): Promise<void> {
     this.report('正在连接 Mac…', true)
+    let connected = false
     try {
       if (!canIUse('SystemCapability.Multimedia.Audio.PlaybackCapture')) {
         this.stop('这台设备不支持系统音频内录。')
         return
       }
       this.peer.on('close', () => this.stop('Mac 已断开连接。'))
-      this.peer.on('error', () => this.stop('请检查 Mac 上的音频连接。'))
+      this.peer.on('error', () => this.stop('请先在 Mac 上重新点「开启声音」，再开始共享。'))
       await this.peer.connect({ address: { address: '127.0.0.1', port: 39281 }, timeout: 3000 })
+      connected = true
       if (this.stopped) {
         return
       }
@@ -79,7 +97,8 @@ export class AudioSession {
         }
       })
     } catch (e) {
-      this.stop('未能开始共享。请确认 Mac 已开启音频并检查手机系统版本。')
+      this.stop(connected ? '系统无法启动内录，请检查设备支持和共享授权。' :
+        '连接失败。请先在 Mac 上重新点「开启声音」，再开始共享。')
     }
   }
 
@@ -91,15 +110,7 @@ export class AudioSession {
 
   private async beginStream(): Promise<void> {
     try {
-      const request = new backgroundTaskManager.ContinuousTaskRequest()
-      request.backgroundTaskModes = [backgroundTaskManager.BackgroundTaskMode.MODE_AUDIO_RECORDING]
-      request.backgroundTaskSubmodes = [backgroundTaskManager.BackgroundTaskSubmode.SUBMODE_AUDIO_RECORD_NORMAL_NOTIFICATION]
-      request.wantAgent = await wantAgent.getWantAgent({
-        wants: [{ bundleName: this.context.abilityInfo.bundleName, abilityName: this.context.abilityInfo.name }],
-        operationType: wantAgent.OperationType.START_ABILITY,
-        requestCode: 1,
-        wantAgentFlags: [wantAgent.WantAgentFlags.UPDATE_PRESENT_FLAG]
-      })
+      const request = await recordingRequest(this.context)
       if (this.stopped) {
         return
       }

@@ -2,8 +2,11 @@ import AVFoundation
 
 final class Recorder {
     // The decoded frame and PCM timestamps share the Core Media host clock.
-    private let writer: AVAssetWriter
-    private let sound: AVAssetWriterInput?
+    private var writer: AVAssetWriter
+    private let hevc: Bool
+    private(set) var writingHEVC = false
+    private let includeAudio: Bool
+    private var sound: AVAssetWriterInput?
     private let pcmFormat = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 48000,
                                           channels: 2, interleaved: true)!
     private var picture: AVAssetWriterInput?
@@ -13,12 +16,33 @@ final class Recorder {
     private var audioEnd = CMTime.zero
     private let frameDuration = CMTime(value: 1, timescale: 60)
 
-    init(url: URL, audio: Bool) throws {
+    init(url: URL, audio: Bool, hevc: Bool = true) throws {
         guard !FileManager.default.fileExists(atPath: url.path) else {
             throw CocoaError(.fileWriteFileExists)
         }
         writer = try AVAssetWriter(outputURL: url, fileType: .mp4)
-        if audio {
+        self.hevc = hevc
+        includeAudio = audio
+    }
+
+    private func start(_ pixel: CVPixelBuffer, at time: CMTime, codec: AVVideoCodecType) throws {
+        // Keep the first canvas through rotation. Both encoders need even dimensions.
+        let settings: [String: Any] = [
+            AVVideoCodecKey: codec,
+            AVVideoWidthKey: (CVPixelBufferGetWidth(pixel) + 1) & ~1,
+            AVVideoHeightKey: (CVPixelBufferGetHeight(pixel) + 1) & ~1,
+            AVVideoScalingModeKey: AVVideoScalingModeResizeAspect,
+            AVVideoCompressionPropertiesKey: [AVVideoAllowFrameReorderingKey: false]
+        ]
+        guard writer.canApply(outputSettings: settings, forMediaType: .video) else {
+            throw CocoaError(.fileWriteUnknown)
+        }
+        let video = AVAssetWriterInput(mediaType: .video, outputSettings: settings)
+        video.expectsMediaDataInRealTime = true
+        guard writer.canAdd(video) else { throw CocoaError(.fileWriteUnknown) }
+        writer.add(video)
+        picture = video
+        if includeAudio {
             let input = AVAssetWriterInput(mediaType: .audio, outputSettings: [
                 AVFormatIDKey: kAudioFormatMPEG4AAC, AVSampleRateKey: 48000,
                 AVNumberOfChannelsKey: 2, AVEncoderBitRateKey: 128000
@@ -27,30 +51,31 @@ final class Recorder {
             guard writer.canAdd(input) else { throw CocoaError(.fileWriteUnknown) }
             writer.add(input)
             sound = input
-        } else {
-            sound = nil
         }
+        guard writer.startWriting() else { throw writer.error ?? CocoaError(.fileWriteUnknown) }
+        writer.startSession(atSourceTime: time)
+        try append(pixel, at: time)
+        firstTime = time
+        writingHEVC = codec == .hevc
     }
 
     func video(_ pixel: CVPixelBuffer, at time: CMTime) throws {
         guard time.isNumeric else { return }
-        if firstTime == nil {
-            // Keep the first canvas through rotation. H.264 needs even dimensions.
-            let input = AVAssetWriterInput(mediaType: .video, outputSettings: [
-                AVVideoCodecKey: AVVideoCodecType.h264,
-                AVVideoWidthKey: (CVPixelBufferGetWidth(pixel) + 1) & ~1,
-                AVVideoHeightKey: (CVPixelBufferGetHeight(pixel) + 1) & ~1,
-                AVVideoScalingModeKey: AVVideoScalingModeResizeAspect,
-                AVVideoCompressionPropertiesKey: [AVVideoAllowFrameReorderingKey: false]
-            ])
-            input.expectsMediaDataInRealTime = true
-            guard writer.canAdd(input) else { throw CocoaError(.fileWriteUnknown) }
-            writer.add(input)
-            guard writer.startWriting() else { throw writer.error ?? CocoaError(.fileWriteUnknown) }
-            writer.startSession(atSourceTime: time)
-            firstTime = time
-            picture = input
+        if firstTime != nil {
+            try append(pixel, at: time)
+            return
         }
+        do {
+            try start(pixel, at: time, codec: hevc ? .hevc : .h264)
+        } catch where hevc {
+            // Only retry before any sample is committed. Never mix codecs in one track.
+            writer.cancelWriting()
+            writer = try AVAssetWriter(outputURL: writer.outputURL, fileType: .mp4)
+            try start(pixel, at: time, codec: .h264)
+        }
+    }
+
+    private func append(_ pixel: CVPixelBuffer, at time: CMTime) throws {
         guard let input = picture, writer.status == .writing else {
             throw writer.error ?? CocoaError(.fileWriteUnknown)
         }

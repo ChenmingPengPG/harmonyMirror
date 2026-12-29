@@ -21,7 +21,7 @@ def check_package(path):
                 or permissions != {"ohos.permission.INTERNET", "ohos.permission.KEEP_BACKGROUND_RUNNING"}):
             raise ValueError()
     except (OSError, ValueError, AttributeError, TypeError, KeyError, zipfile.BadZipFile, RuntimeError) as exc:
-        raise RuntimeError("请选择本项目为手机签名的「投屏音频」HAP，包名、入口或权限不符。") from exc
+        raise RuntimeError("请选择本项目为手机签名的「投屏助手」HAP，包名、入口或权限不符。") from exc
 
 
 def ensure_installed(hdc, target, path):
@@ -36,7 +36,7 @@ def ensure_installed(hdc, target, path):
     try:
         hdc(*target, "install", str(path.resolve()))
     except RuntimeError as exc:
-        raise RuntimeError("音频助手安装失败，请确认手机已授权并检查签名。") from exc
+        raise RuntimeError("投屏助手安装失败，请确认手机已授权并检查签名。") from exc
     if not installed():
         raise RuntimeError("手机未完成安装。请检查签名、调试 Profile、手机授权和系统版本。")
 

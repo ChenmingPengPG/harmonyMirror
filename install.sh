@@ -1,14 +1,19 @@
 #!/bin/bash
 set -euo pipefail
 cd "$(dirname "$0")"
-case "${1:-}" in
-    "") launch=yes ;;
-    --no-open) launch=no ;;
-    --help) echo "用法：bash install.sh [--no-open]    优先安装到 /Applications，默认安装后启动。"; exit 0 ;;
-    *) echo "未知参数。使用 bash install.sh --help 查看用法。" >&2; exit 2 ;;
-esac
+launch=yes
+sign_audio=no
+for option in "$@"; do
+    case "$option" in
+        --no-open) launch=no ;;
+        --with-helper|--with-audio) sign_audio=yes ;;
+        --help) echo "用法：bash install.sh [--no-open] [--with-helper]    --with-helper 通过华为开发者账号登记 USB 真机并申请调试签名，详见 AudioCompanion/README.md。"; exit 0 ;;
+        *) echo "未知参数。使用 bash install.sh --help 查看用法。" >&2; exit 2 ;;
+    esac
+done
 
 fail() { echo "安装失败。$*" >&2; exit 1; }
+[[ "$sign_audio" = no || -z "${HM_AUDIO_HAP:-}" ]] || fail "已有签名包时请去掉 --with-helper。"
 [[ "$(uname -s)" = Darwin ]] || fail "需要 macOS。"
 major="$(sw_vers -productVersion | cut -d. -f1)"
 ((major >= 13)) || fail "需要 macOS 13 或更高版本。"
@@ -63,6 +68,10 @@ mkdir -p "$contents/MacOS" "$contents/Resources"
 echo "2/4  准备并校验运行依赖"
 /usr/bin/python3 -IB scripts/dependencies.py "$contents/Resources/tools" "$arch" "$target/Contents/Resources"
 "$contents/Resources/tools/hdc" -v
+if [[ "$sign_audio" = yes ]]; then
+    bash scripts/sign-audio.sh "$stage" "$contents/Resources/tools/hdc"
+    HM_AUDIO_HAP="$stage/AudioCompanion/entry/build/default/outputs/default/entry-default-signed.hap"
+fi
 echo "3/4  在这台 Mac 上编译应用"
 cp Resources/Info.plist "$contents/"
 cp Resources/Preview.icns Sources/bridge.py Sources/connection.py Sources/companion.py "$contents/Resources/"
@@ -73,7 +82,7 @@ if [[ -n "${HM_AUDIO_HAP:-}" || -f "$hap" || -f "$target/Contents/Resources/Audi
     if [[ -z "${HM_AUDIO_HAP:-}" && ! -f "$hap" ]]; then hap="$target/Contents/Resources/AudioCompanion.hap"; fi
     /usr/bin/python3 -IB Sources/companion.py "$hap"
     cp "$hap" "$contents/Resources/AudioCompanion.hap"
-    echo "已附带音频助手，将在用户首次开启声音时通过 HDC 安装。"
+    echo "已附带投屏助手，将在首次使用 H.265 或声音时通过 HDC 安装。"
 fi
 codesign --force --sign - "$app"
 codesign --verify --deep --strict "$app"

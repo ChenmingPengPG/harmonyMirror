@@ -1,11 +1,14 @@
-"""HDC session for H.264 video or an explicitly selected system-audio companion."""
+"""HDC session for H.264 video or optional companion HEVC and system audio."""
+import argparse
 import hashlib
 import os
 from pathlib import Path
+import re
 import secrets
 import select
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import time
@@ -159,7 +162,42 @@ def stream(port, timeout=10):
                 process.terminate()
 
 
-def audio(serial, package=None):
+def receive_hevc(client, timeout):
+    pending = bytearray()
+    initial = True
+    ready = False
+    # Only a VCL NAL (type 0..31) carries picture data. VPS/SPS/PPS may arrive alone.
+    picture = re.compile(rb"\x00\x00\x01[\x00-\x3f]")
+    for block in chunks(client, timeout, lambda: ready):
+        pending.extend(block)
+        while len(pending) >= 4:
+            if pending.startswith(b"HMV1"):
+                if len(pending) < 12:
+                    break
+                if not all(1 <= n <= 16384 for n in struct.unpack_from(">II", pending, 4)):
+                    raise RuntimeError("H.265 手机屏幕尺寸无效。")
+                # Swift expects dimensions first, then tagged resize notifications.
+                output(pending[4:12] if initial else pending[:12])
+                del pending[:12]
+                initial = False
+                continue
+            if initial:
+                raise RuntimeError("H.265 助手协议不匹配。")
+            size = int.from_bytes(pending[:4], "big")
+            if not 5 <= size <= MAX_FRAME:
+                raise RuntimeError("H.265 数据包长度无效。")
+            end = 4 + size
+            if len(pending) < end:
+                break
+            if not pending.startswith((b"\x00\x00\x01", b"\x00\x00\x00\x01"), 4, end):
+                raise RuntimeError("H.265 数据格式无效。")
+            output(pending[:end])
+            if not ready and picture.search(pending, 4, end):
+                ready = True
+            del pending[:end]
+
+
+def companion(serial, package, hevc):
     # An opt-in, local-only reverse tunnel. The phone starts capture after consent.
     target = ("-t", serial)
     if package is not None:
@@ -171,22 +209,29 @@ def audio(serial, package=None):
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
         listener.listen(1)
-        phone, mac = "tcp:39281", f"tcp:{listener.getsockname()[1]}"
+        port, label = (39282, "H.265") if hevc else (39281, "音频")
+        phone, mac = f"tcp:{port}", f"tcp:{listener.getsockname()[1]}"
         if "result:OK" not in hdc(*target, "rport", phone, mac):
-            raise RuntimeError("无法建立音频通道，请检查手机和 39281 端口是否可用。")
+            raise RuntimeError(f"无法建立{label}通道，请检查手机和 {port} 端口是否可用。")
         try:
             if package is not None:
-                reply = hdc(*target, "shell", f"aa start -a EntryAbility -b {BUNDLE}")
+                mode = " --ps mode hevc" if hevc else ""
+                reply = hdc(*target, "shell", f"aa start -a EntryAbility -b {BUNDLE}{mode}")
                 if "success" not in reply.lower():
-                    raise RuntimeError("无法启动「投屏音频」，请在手机检查安装与授权。")
-            output(b"READY\n")
+                    raise RuntimeError("无法启动「投屏助手」，请在手机检查安装与授权。")
+            output((serial + "\n").encode() if hevc else b"READY\n")
+            deadline = time.monotonic() + 120 if hevc else None
             while not stopping:
                 ready, _, _ = select.select([0, listener], [], [], 0.3)
                 if 0 in ready and not os.read(0, 1):
                     return
+                if hevc and time.monotonic() >= deadline:
+                    raise RuntimeError("H.265 连接超时，请在手机上确认共享屏幕。")
                 if listener not in ready:
                     continue
                 with listener.accept()[0] as client:
+                    if hevc:
+                        return receive_hevc(client, deadline - time.monotonic())
                     header = bytearray()
                     for block in chunks(client, 120, lambda: len(header) == 4):
                         if len(header) < 4:
@@ -202,6 +247,10 @@ def audio(serial, package=None):
                     return
         finally:
             hdc(*target, "fport", "rm", phone, mac)
+
+
+def audio(serial, package=None):
+    companion(serial, package, hevc=False)
 
 
 def cancelled():
@@ -251,19 +300,35 @@ def mirror(serial):
         hdc(*target, "shell", f"rm -f {remote}")
 
 
-def main(address=""):
+def main(address="", hevc_package=None):
     with device(hdc, address) as serial:
-        mirror(serial)
+        if hevc_package is None:
+            mirror(serial)
+        else:
+            companion(serial, hevc_package, hevc=True)
+
+
+def cli(args):
+    package = RESOURCES / "AudioCompanion.hap"
+    if args[:1] == ["--audio"]:
+        if len(args) not in (2, 3):
+            raise RuntimeError("请指定音频设备及可选的 HAP 路径。")
+        audio(args[1], Path(args[2]) if len(args) == 3 else package)
+    elif args[:1] == ["--hevc"]:
+        parser = argparse.ArgumentParser(prog="bridge.py --hevc", allow_abbrev=False)
+        parser.add_argument("address", nargs="?", default="")
+        parser.add_argument("--hap", type=Path, default=package)
+        options = parser.parse_args(args[1:])
+        main(options.address, options.hap)
+    else:
+        main(args[0] if args else "")
 
 
 if __name__ == "__main__":
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGINT, stop)
     try:
-        if sys.argv[1:2] == ["--audio"]:
-            audio(sys.argv[2], Path(sys.argv[3]) if len(sys.argv) > 3 else RESOURCES / "AudioCompanion.hap")
-        else:
-            main(sys.argv[1] if len(sys.argv) > 1 else "")
+        cli(sys.argv[1:])
     except BrokenPipeError:
         pass
     except RuntimeError as exc:

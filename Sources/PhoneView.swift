@@ -2,6 +2,9 @@ import AppKit
 import ImageIO
 
 final class PhoneView: NSView {
+    var phoneSize: CGSize? {
+        didSet { if oldValue != phoneSize { origin = nil } }
+    }
     var frameImage: CGImage? {
         didSet {
             if oldValue?.width != frameImage?.width || oldValue?.height != frameImage?.height {
@@ -27,11 +30,16 @@ final class PhoneView: NSView {
         if let image = frameImage { NSGraphicsContext.current?.cgContext.draw(image, in: display) }
     }
 
-    // H.264 uses the original display size. AppKit's origin is at bottom left.
+    // HEVC may scale the phone or letterbox it inside a fixed encoder surface.
     func phonePoint(_ point: NSPoint) -> NSPoint? {
-        let box = display
+        var box = display
         guard let image = frameImage, box.contains(point) else { return nil }
-        let w = CGFloat(image.width), h = CGFloat(image.height)
+        let w = phoneSize?.width ?? CGFloat(image.width), h = phoneSize?.height ?? CGFloat(image.height)
+        if abs((box.width / box.height) / (w / h) - 1) > 0.005 {
+            let factor = min(box.width / w, box.height / h)
+            box = box.insetBy(dx: (box.width - w * factor) / 2, dy: (box.height - h * factor) / 2)
+            guard box.contains(point) else { return nil }
+        }
         let x = min(w - 1, (point.x - box.minX) * w / box.width)
         let y = min(h - 1, (box.maxY - point.y) * h / box.height)
         return NSPoint(x: floor(x), y: floor(y))
@@ -62,7 +70,7 @@ final class PhoneView: NSView {
         guard let p = location(event), let image = frameImage, event.momentumPhase.isEmpty,
               event.timestamp - lastWheel > 0.32, abs(event.scrollingDeltaY) >= 1 else { return }
         lastWheel = event.timestamp
-        let h = image.height, x = Int(p.x)
+        let h = phoneSize.map { Int($0.height) } ?? image.height, x = Int(p.x)
         let mid = max(h/5, min(4*h/5, Int(p.y)))
         let distance = event.scrollingDeltaY > 0 ? h/7 : -h/7
         performInput("uinput -T -m \(x) \(mid-distance) \(x) \(mid+distance) 280")

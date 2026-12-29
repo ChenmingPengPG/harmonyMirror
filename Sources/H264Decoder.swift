@@ -3,10 +3,14 @@ import VideoToolbox
 
 // One serial decoder per stream. Each packet contains parameter sets or one access unit.
 final class H264Decoder {
+    private let hevc: Bool
+    private var vps = Data()
     private var sps = Data()
     private var pps = Data()
     private var session: VTDecompressionSession?
     private var format: CMVideoFormatDescription?
+
+    init(hevc: Bool = false) { self.hevc = hevc }
 
     deinit { reset() }
 
@@ -17,7 +21,9 @@ final class H264Decoder {
     }
 
     private func start() throws {
-        let description = try CMVideoFormatDescription(h264ParameterSets: [sps, pps])
+        let description = try hevc
+            ? CMVideoFormatDescription(hevcParameterSets: [vps, sps, pps])
+            : CMVideoFormatDescription(h264ParameterSets: [sps, pps])
         let options = [kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder: true] as CFDictionary
         let pixels = [kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_32BGRA] as CFDictionary
         let status = VTDecompressionSessionCreate(allocator: nil, formatDescription: description,
@@ -38,17 +44,19 @@ final class H264Decoder {
             let next = frame.range(of: marker, in: start..<frame.endIndex)
             var end = next?.lowerBound ?? frame.endIndex
             while end > start && frame[end - 1] == 0 { end -= 1 }
-            guard start < end else { throw CocoaError(.fileReadCorruptFile) }
+            guard end - start >= (hevc ? 2 : 1) else { throw CocoaError(.fileReadCorruptFile) }
             let unit = frame[start..<end]
-            let type = frame[start] & 0x1f
-            switch type {
-            case 7:
+            let type = hevc ? (frame[start] >> 1) & 0x3f : frame[start] & 0x1f
+            switch (hevc, type) {
+            case (true, 32):
+                if unit != vps { vps = Data(unit); reset() }
+            case (false, 7), (true, 33):
                 if unit != sps { sps = Data(unit); reset() }
-            case 8:
+            case (false, 8), (true, 34):
                 if unit != pps { pps = Data(unit); reset() }
-            case 1, 5:
-                // AVCC uses a big-endian length for each slice in the same sample.
-                keyframe = keyframe || type == 5
+            case (false, 1), (false, 5), (true, 0...9), (true, 16...21):
+                // Preserve every slice of the same picture. HEVC BLA, IDR and CRA start a new chain.
+                keyframe = keyframe || (hevc ? type >= 16 : type == 5)
                 withUnsafeBytes(of: UInt32(unit.count).bigEndian) { sampleData.append(contentsOf: $0) }
                 sampleData.append(unit)
             default:
@@ -60,7 +68,7 @@ final class H264Decoder {
         guard !sampleData.isEmpty else { return nil }
         if session == nil {
             // A P-frame from the old orientation cannot start a new reference chain.
-            guard keyframe, !sps.isEmpty, !pps.isEmpty else { return nil }
+            guard keyframe, !sps.isEmpty, !pps.isEmpty, !hevc || !vps.isEmpty else { return nil }
             try start()
         }
         guard let decoder = session, let description = format else { throw CocoaError(.fileReadCorruptFile) }
