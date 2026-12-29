@@ -4,7 +4,7 @@ cd "$(dirname "$0")"
 case "${1:-}" in
     "") launch=yes ;;
     --no-open) launch=no ;;
-    --help) echo "用法：bash install.sh [--no-open]    安装到 ~/Applications，默认安装后启动。"; exit 0 ;;
+    --help) echo "用法：bash install.sh [--no-open]    优先安装到 /Applications，默认安装后启动。"; exit 0 ;;
     *) echo "未知参数。使用 bash install.sh --help 查看用法。" >&2; exit 2 ;;
 esac
 
@@ -32,7 +32,13 @@ if ! has_tools; then
     has_tools || fail "等待超时。完成命令行工具安装后请重试。"
 fi
 
-dest="${HM_APP_DIR:-$HOME/Applications}"
+dest="${HM_APP_DIR:-}"
+if [[ -z "$dest" ]]; then
+    dest=/Applications
+    if [[ ! -e "$dest/鸿蒙投屏.app" && ( -e "$HOME/Applications/鸿蒙投屏.app" || ! -w "$dest" ) ]]; then
+        dest="$HOME/Applications"
+    fi
+fi
 target="$dest/鸿蒙投屏.app"
 id="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' Resources/Info.plist)"
 mkdir -p "$dest"
@@ -59,12 +65,20 @@ echo "2/4  准备并校验运行依赖"
 "$contents/Resources/tools/hdc" -v
 echo "3/4  在这台 Mac 上编译应用"
 cp Resources/Info.plist "$contents/"
-cp Resources/Preview.icns Sources/bridge.py "$contents/Resources/"
-xcrun swiftc -O -swift-version 5 -target "$arch-apple-macosx13.0" Sources/PhoneView.swift Sources/main.swift -o "$contents/MacOS/HarmonyMirror"
+cp Resources/Preview.icns Sources/bridge.py Sources/connection.py Sources/companion.py "$contents/Resources/"
+xcrun swiftc -O -swift-version 5 -target "$arch-apple-macosx13.0" Sources/*.swift -o "$contents/MacOS/HarmonyMirror"
+cp AudioCompanion/README.md "$contents/Resources/音频安装说明.txt"
+hap="${HM_AUDIO_HAP:-$PWD/AudioCompanion/entry/build/default/outputs/default/entry-default-signed.hap}"
+if [[ -n "${HM_AUDIO_HAP:-}" || -f "$hap" || -f "$target/Contents/Resources/AudioCompanion.hap" ]]; then
+    if [[ -z "${HM_AUDIO_HAP:-}" && ! -f "$hap" ]]; then hap="$target/Contents/Resources/AudioCompanion.hap"; fi
+    /usr/bin/python3 -IB Sources/companion.py "$hap"
+    cp "$hap" "$contents/Resources/AudioCompanion.hap"
+    echo "已附带音频助手，将在用户首次开启声音时通过 HDC 安装。"
+fi
 codesign --force --sign - "$app"
 codesign --verify --deep --strict "$app"
 echo "4/4  安装到 $target"
 if [[ -d "$target" ]]; then mv "$target" "$stage/previous.app"; fi
 mv "$app" "$target"
-echo "安装完成。请用数据线连接一台已授权 USB 调试的鸿蒙手机。"
+echo "安装完成。请连接已授权的 USB 设备，或在应用中选择 Wi-Fi。"
 if [[ "$launch" = yes ]]; then open "$target"; fi

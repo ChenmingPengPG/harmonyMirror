@@ -25,7 +25,7 @@ class InstallTests(unittest.TestCase):
     def run_session(self, busy=False):
         commands = []
         name = "hm_test.so"
-        command = f"uitest start-daemon singleness --extension-name {name}"
+        command = f"uitest start-daemon singleness --extension-name {name}" + bridge.OPTIONS
 
         def fake(*args):
             commands.append(args)
@@ -44,7 +44,7 @@ class InstallTests(unittest.TestCase):
                 return "Forwardport result:OK"
             return ""
 
-        with patch.object(bridge, "hdc", side_effect=fake), patch.object(bridge, "AGENT") as agent, \
+        with patch.object(bridge, "cancelled", return_value=False), patch.object(bridge, "hdc", side_effect=fake), patch.object(bridge, "AGENT") as agent, \
                 patch.object(bridge.hashlib, "sha256") as sha, patch.object(bridge.secrets, "token_hex", return_value="test"), \
                 patch.object(bridge, "stream", side_effect=RuntimeError("stream stopped")):
             agent.is_file.return_value = True

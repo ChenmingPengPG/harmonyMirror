@@ -1,7 +1,8 @@
 import sys
 import unittest
+from base64 import b64decode
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "Sources"))
 import bridge
@@ -17,47 +18,129 @@ class DeviceTests(unittest.TestCase):
                 bridge.select_device(listing)
 
 
+# Synthetic x264 video as in DecoderTests. The first access unit includes SPS and PPS.
+IDR = b64decode(
+    "AAAAAQkQAAAAAWdkAAussgUb8mAiAAADAAIAAAMAeR4oVJAAAAABaOvDyyLAAAAB"
+    "ZYiEBL/+6Mn8yysv49Q3s0Yps0mnHMI9HTDq9Ryj5DauJTJ32SFGV5K3VVskIeEA"
+    "AAFlD4iEBL/+6Mn8yysv49Q3s0Yps0mnHMI9HTDq9Ryj5DauJTJ32SFGV5K3VVskIeE=")
+P_FRAME = b64decode("AAABQZo7EFP//taMsPeAAAABQQ+aOxBT//7WjLD3gA==")
+# Uncompressed gRPC ReplyMessage with payload["width"].val_int before
+# payload["data"].val_bytes. The IDR needs multi-byte protobuf length fields.
+METADATA = bytes.fromhex("10 01 1a 0c 0a 05") + b"width" + bytes.fromhex("12 03 08 a0 01")
+FIRST = (bytes.fromhex("00 00 00 00 b1") + METADATA + bytes.fromhex("1a 9e 01 0a 04")
+         + b"data" + bytes.fromhex("12 95 01 2a 92 01") + IDR)
+SECOND = (bytes.fromhex("00 00 00 00 3b") + METADATA + bytes.fromhex("1a 29 0a 04")
+          + b"data" + bytes.fromhex("12 21 2a 1f") + P_FRAME)
+
+
+class PacketTests(unittest.TestCase):
+    def test_every_split_keeps_the_incomplete_message_for_the_next_read(self):
+        for split in range(len(FIRST)):
+            with self.subTest(split=split):
+                pending = bytearray(FIRST[:split])
+                self.assertEqual(list(bridge.packets(pending)), [])
+                pending.extend(FIRST[split:] + SECOND + FIRST[:3])
+                self.assertEqual(list(bridge.packets(pending)), [IDR, P_FRAME])
+                self.assertEqual(pending, FIRST[:3])
+
+    def test_impossible_lengths_and_compression_are_rejected_before_buffering_payload(self):
+        for header in (bytes(5), b"\x00\x01\x00\x00\x01", b"\x00\xff\xff\xff\xff", b"\x01\x00\x00\x00\x10"):
+            with self.subTest(header=header), self.assertRaises(ValueError):
+                list(bridge.packets(bytearray(header)))
+
+    def test_malformed_protobuf_and_non_video_payload_are_not_forwarded(self):
+        for message in (b"\x1a\x80", b"\x1a\x05abc", b"\x0f\x00", METADATA,
+                        SECOND[5:].replace(b"\x00\x00\x01", b"xyz")):
+            with self.subTest(message=message), self.assertRaises(ValueError):
+                bridge.video_data(message)
+
+
 class StreamTests(unittest.TestCase):
-    def receive(self, *chunks):
-        # Drive the same select loop without using real USB, sockets or terminal descriptors.
-        with patch.object(bridge, "socket") as net, patch.object(bridge, "os") as io, \
-                patch.object(bridge, "select") as poll, patch.object(bridge, "time") as clock:
-            phone = net.create_connection.return_value.__enter__.return_value
-            phone.recv.side_effect = chunks
-            clock.monotonic.return_value = 0
-            io.read.return_value = b""
-            output = bytearray()
+    def setUp(self):
+        # No real curl, HDC, network, clock or file descriptors.
+        for name in ("subprocess", "socket", "hdc", "os", "select", "time"):
+            mock = patch.object(bridge, name)
+            mock.start()
+            self.addCleanup(mock.stop)
+        self.process = bridge.subprocess.Popen.return_value.__enter__.return_value
+        self.process.poll.return_value = None
+        self.listener = bridge.socket.socket.return_value.__enter__.return_value
+        self.listener.getsockname.return_value = ("127.0.0.1", 50001)
+        bridge.hdc.return_value = "Forwardport result:OK"
+        self.output = bytearray()
 
-            def write(fd, data):
-                self.assertEqual(fd, 1)
-                output.extend(data[:5])  # A short pipe write must not lose any bytes.
-                return min(len(data), 5)
+    def feed(self, *blocks):
+        # Exhaust the source, spend longer than either startup deadline idle, then close stdin.
+        pending = list(blocks)
+        bridge.time.monotonic.return_value = 0
 
-            def events(readers, writers, errors, timeout):
-                self.assertLess(poll.select.call_count, 100, "stream failed to stop")
-                if writers:
-                    return [], writers, []
-                if phone.recv.call_count < len(chunks):
-                    return [phone], [], []
-                if clock.monotonic.return_value == 0:
-                    clock.monotonic.return_value = 2
-                    return [], [], []  # No screen changes, longer than the first-frame deadline.
-                self.assertIn(0, readers)
-                return [0], [], []  # The Mac window closed.
+        def events(readers, writers, errors, timeout):
+            self.assertLess(bridge.select.select.call_count, 100, "stream failed to stop")
+            if writers:
+                return [], writers, []
+            if self.listener in readers:
+                return [self.listener], [], []
+            if pending:
+                return [fd for fd in readers if fd != 0], [], []
+            if bridge.time.monotonic.return_value == 0:
+                bridge.time.monotonic.return_value = 130
+                return [], [], []
+            return [0], [], []
 
-            io.write.side_effect = write
-            poll.select.side_effect = events
+        def write(fd, data):
+            self.assertEqual(fd, 1)
+            self.output.extend(data[:5])
+            return min(len(data), 5)
+
+        bridge.select.select.side_effect = events
+        bridge.os.read.side_effect = lambda fd, size: b"" if fd == 0 else pending.pop(0)
+        bridge.os.write.side_effect = write
+
+    def test_short_writes_and_a_static_display_do_not_lose_or_end_video(self):
+        self.feed(FIRST[:3], FIRST[3:28], FIRST[28:] + SECOND)
+        bridge.stream(12345, timeout=0.2)
+        expected = b"".join(len(frame).to_bytes(4, "big") + frame for frame in (IDR, P_FRAME))
+        self.assertEqual(self.output, expected)
+        self.process.stdin.write.assert_called_once_with(bytes(5))
+        self.assertEqual(bridge.subprocess.Popen.call_args.args[0][-1],
+                         "http://127.0.0.1:12345/ScrcpyService/onStart")
+        bridge.os.read.assert_called_with(0, 1)
+
+    def test_incomplete_first_message_still_times_out_and_stops_capture(self):
+        self.feed(FIRST[:-1])
+        with self.assertRaisesRegex(RuntimeError, "超时"):
             bridge.stream(12345, timeout=0.2)
-            self.assertTrue(io.read.called, "a static screen should wait for the parent to close")
-            return bytes(output)
+        self.assertEqual(self.output, b"")
+        self.assertEqual(bridge.subprocess.run.call_args.args[0][-1],
+                         "http://127.0.0.1:12345/ScrcpyService/onEnd")
+        self.process.terminate.assert_called_once()
 
-    def test_fragmented_and_coalesced_frames_survive_idle_until_window_closes(self):
-        first = b"\xff\xd8\xffabc\xff\xd9"
-        second = b"\xff\xd8\xffxyz123\xff\xd9"
-        result = self.receive(b'{"res', b'ult":true}\n\xff', first[1:-1], b"\xd9\n" + second)
-        expected = b"".join(len(f).to_bytes(4, "big") + f for f in (first, second))
-        self.assertEqual(result, expected)
+    def test_audio_handshake_can_span_reads_and_share_a_read_with_pcm(self):
+        self.feed(b"H", b"MA", b"1\0\x01", b"\x02\x03")
+        bridge.audio("phone")
+        self.listener.bind.assert_called_once_with(("127.0.0.1", 0))
+        self.assertEqual(self.output, b"READY\n\0\x01\x02\x03")
+        self.assertEqual(bridge.hdc.call_args_list, [
+            call("-t", "phone", "rport", "tcp:39281", "tcp:50001"),
+            call("-t", "phone", "fport", "rm", "tcp:39281", "tcp:50001")])
 
-    def test_acknowledgement_without_a_complete_frame_must_time_out(self):
-        with self.assertRaises(RuntimeError):
-            self.receive(b'{"result":true}\n\xff\xd8\xffpartial')
+    def test_wrong_audio_protocol_releases_only_its_own_reverse_tunnel(self):
+        self.feed(b"HMA2invalid")
+        with self.assertRaisesRegex(RuntimeError, "协议"):
+            bridge.audio("phone")
+        self.assertEqual(self.output, b"READY\n")
+        self.assertEqual(bridge.hdc.call_args, call("-t", "phone", "fport", "rm", "tcp:39281", "tcp:50001"))
+
+    def test_partial_audio_header_cannot_hold_the_reverse_port_indefinitely(self):
+        self.feed(b"HM")
+        with self.assertRaisesRegex(RuntimeError, "超时"):
+            bridge.audio("phone")
+        self.assertEqual(self.output, b"READY\n")
+        self.assertEqual(bridge.hdc.call_args, call("-t", "phone", "fport", "rm", "tcp:39281", "tcp:50001"))
+
+    def test_occupied_audio_port_is_not_removed_and_never_signals_ready(self):
+        bridge.hdc.return_value = "[Fail]TCP Port listen failed at 39281"
+        with self.assertRaisesRegex(RuntimeError, "音频"):
+            bridge.audio("phone")
+        bridge.hdc.assert_called_once_with("-t", "phone", "rport", "tcp:39281", "tcp:50001")
+        bridge.os.write.assert_not_called()

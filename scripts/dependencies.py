@@ -1,4 +1,4 @@
-"""Prepare only the pinned HDC and UI Test files used at runtime."""
+"""Prepare only the pinned HDC and H.264 screen capture files used at runtime."""
 import hashlib
 import io
 import shutil
@@ -29,7 +29,7 @@ FILES = ("hdc", "libusb_shared.dylib", "NOTICE.txt", "oh-uni-package.json")
 WHEEL = ("https://mirrors.huaweicloud.com/repository/pypi/xdevice-devicetest/"
          "26.0.0.500/xdevice_devicetest-26.0.0.500-py3-none-any.whl")
 WHEEL_SHA = "810b2d33bb86a6fe91c5f24fe9bc33cc3937e3af84ce1d760e3257bb648f9c06"
-AGENT_SHA = "5dfbaca7e274a85bece8f225148ceb759b94d7319b956b9a7ea40d37944e4a9b"
+AGENT_SHA = "98bbc964fef1c4d17b446ec717102b855d09224b23fc1872bf70e1f928d010dd"
 
 
 def digest(data):
@@ -83,7 +83,7 @@ def prepare(tools, arch, previous):
     for name in FILES[:2]:
         subprocess.run(["/usr/bin/codesign", "--verify", "--strict", str(tools / name)], check=True)
 
-    agent = tools.parent / "agent.so"
+    agent = tools.parent / "capture.so"
     license_name = "xdevice-LICENSE.txt"
     if ((previous / agent.name).is_file() and (previous / license_name).is_file()
             and digest((previous / agent.name).read_bytes()) == AGENT_SHA):
@@ -92,7 +92,7 @@ def prepare(tools, arch, previous):
     else:
         print("正在获取鸿蒙真机投屏组件（约 3.3 MB）…", flush=True)
         with zipfile.ZipFile(io.BytesIO(download(WHEEL, WHEEL_SHA))) as wheel:
-            agent.write_bytes(wheel.read("devicetest/res/prototype/native/uitest_agent_v1.2.3.so"))
+            agent.write_bytes(wheel.read("devicetest/res/recorder/libscrcpy_server_unix_6.6-20260418.z.so"))
             license_path = "xdevice_devicetest-26.0.0.500.dist-info/licenses/LICENSE"
             (tools.parent / license_name).write_bytes(wheel.read(license_path))
     if digest(agent.read_bytes()) != AGENT_SHA:

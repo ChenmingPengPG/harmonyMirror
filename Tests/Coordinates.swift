@@ -18,15 +18,15 @@ struct Coordinates {
         precondition(point(400, 300) == nil, "收到首帧前不得触发手机操作")
 
         // Landscape fills the width and leaves 100 points above and below.
-        view.frameImage = image(1600, 800)
+        view.frameImage = image(3200, 1600)
         precondition(point(400, 99) == nil && point(400, 501) == nil, "上下黑边不可点击")
-        precondition(point(400, 300) == NSPoint(x: 1600, y: 800), "半尺寸画面应映射到真机中心")
+        precondition(point(400, 300) == NSPoint(x: 1600, y: 800), "原始尺寸 H.264 画面应映射到真机中心")
         precondition(point(200, 400) == NSPoint(x: 800, y: 400), "手机坐标应从左上角开始")
         precondition(point(200, 200) == NSPoint(x: 800, y: 1200), "向下移动应增大手机纵坐标")
         precondition(point(799.9, 100) == NSPoint(x: 3199, y: 1599), "边缘点击不得超出手机分辨率")
 
         // After rotation the same view has 250 points of padding on each side.
-        view.frameImage = image(800, 1600)
+        view.frameImage = image(1600, 3200)
         precondition(point(249, 300) == nil && point(551, 300) == nil, "竖屏左右黑边不可点击")
         precondition(point(400, 300) == NSPoint(x: 800, y: 1600), "旋转后应更新真机中心坐标")
         precondition(point(325, 450) == NSPoint(x: 400, y: 800), "竖屏坐标应扣除左侧黑边")

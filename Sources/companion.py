@@ -1,0 +1,49 @@
+"""Install the selected, device-signed audio companion only on explicit audio use."""
+import json
+from pathlib import Path
+import zipfile
+
+BUNDLE = "dev.harmonymirror.audio"
+
+
+def check_package(path):
+    # Check identity and requested permissions before sending the HAP. Signature
+    # verification and device authorization are enforced by the phone installer.
+    try:
+        with zipfile.ZipFile(path) as hap:
+            if hap.namelist().count("module.json") != 1 or hap.getinfo("module.json").file_size > 524288:
+                raise ValueError()
+            meta = json.loads(hap.read("module.json"))
+        module = meta["module"]
+        permissions = {item["name"] for item in module.get("requestPermissions", [])}
+        if (meta["app"]["bundleName"] != BUNDLE or module["mainElement"] != "EntryAbility"
+                or "phone" not in module["deviceTypes"] or module["type"] != "entry"
+                or permissions != {"ohos.permission.INTERNET", "ohos.permission.KEEP_BACKGROUND_RUNNING"}):
+            raise ValueError()
+    except (OSError, ValueError, AttributeError, TypeError, KeyError, zipfile.BadZipFile, RuntimeError) as exc:
+        raise RuntimeError("请选择本项目为手机签名的「投屏音频」HAP，包名、入口或权限不符。") from exc
+
+
+def ensure_installed(hdc, target, path):
+    def installed():
+        return hdc(*target, "shell", f"bm dump -n {BUNDLE}").startswith(BUNDLE + ":")
+
+    if installed():
+        return
+    if not path.is_file():
+        raise RuntimeError("AUDIO_APP_REQUIRED")
+    check_package(path)
+    try:
+        hdc(*target, "install", str(path.resolve()))
+    except RuntimeError as exc:
+        raise RuntimeError("音频助手安装失败，请确认手机已授权并检查签名。") from exc
+    if not installed():
+        raise RuntimeError("手机未完成安装。请检查签名、调试 Profile、手机授权和系统版本。")
+
+
+if __name__ == "__main__":
+    import sys
+    try:
+        check_package(Path(sys.argv[1]))
+    except RuntimeError as error:
+        sys.exit(str(error))

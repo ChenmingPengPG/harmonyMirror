@@ -27,11 +27,11 @@ final class PhoneView: NSView {
         if let image = frameImage { NSGraphicsContext.current?.cgContext.draw(image, in: display) }
     }
 
-    // The device sends half-size JPEGs. AppKit's origin is at bottom left.
+    // H.264 uses the original display size. AppKit's origin is at bottom left.
     func phonePoint(_ point: NSPoint) -> NSPoint? {
         let box = display
         guard let image = frameImage, box.contains(point) else { return nil }
-        let w = CGFloat(image.width * 2), h = CGFloat(image.height * 2)
+        let w = CGFloat(image.width), h = CGFloat(image.height)
         let x = min(w - 1, (point.x - box.minX) * w / box.width)
         let y = min(h - 1, (box.maxY - point.y) * h / box.height)
         return NSPoint(x: floor(x), y: floor(y))
@@ -62,7 +62,7 @@ final class PhoneView: NSView {
         guard let p = location(event), let image = frameImage, event.momentumPhase.isEmpty,
               event.timestamp - lastWheel > 0.32, abs(event.scrollingDeltaY) >= 1 else { return }
         lastWheel = event.timestamp
-        let h = image.height * 2, x = Int(p.x)
+        let h = image.height, x = Int(p.x)
         let mid = max(h/5, min(4*h/5, Int(p.y)))
         let distance = event.scrollingDeltaY > 0 ? h/7 : -h/7
         performInput("uinput -T -m \(x) \(mid-distance) \(x) \(mid+distance) 280")

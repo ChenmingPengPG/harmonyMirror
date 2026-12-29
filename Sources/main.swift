@@ -1,21 +1,39 @@
 import AppKit
-import ImageIO
+import UniformTypeIdentifiers
+import AVFoundation
 
 final class Mirror: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
     private var window: NSWindow!
     private let screen = PhoneView()
-    private let status = NSTextField(labelWithString: "正在连接 USB 设备…")
+    private let status = NSTextField(labelWithString: "准备连接…")
+    private let notice = NSTextField(wrappingLabelWithString: "")
+    private let transport = NSSegmentedControl(labels: ["USB", "Wi-Fi"], trackingMode: .selectOne,
+                                               target: nil, action: nil)
+    private let address = NSTextField()
+    private let connect = NSButton()
+    private let audioButton = NSButton()
+    private let record = NSButton()
+    private let mode = NSSegmentedControl(labels: ["直接输入", "编辑后写入"], trackingMode: .selectOne,
+                                          target: nil, action: nil)
     private let composer = NSTextField()
-    private let writeButton = NSButton(title: "写入手机", target: nil, action: nil)
-    private var stream = Process()
-    private var lifetime = Pipe()
+    private let direct = DirectInput(frame: .zero)
+    private let writeButton = NSButton()
     private let controls = DispatchQueue(label: "phone.input")
     private var serial = ""
-    private var active = false
+    private var video: Bridge?
+    private var audio: Bridge?
+    private var monitor: AudioMonitor?
+    private var pixel: CVPixelBuffer?
+    private var recorder: Recorder?
+    private var recordingURL: URL?
+    private var finalizing = false
+    private var quitting = false
+    private var reconnect = false
     private var writing = false
+    private var active: Bool { pixel != nil && video?.stopping == false }
+    private var liveInput: Bool { mode.selectedSegment == 0 }
 
     func applicationDidFinishLaunching(_ note: Notification) {
-        // HDC uses the macOS per-user temporary directory on each invocation.
         setenv("TMPDIR", FileManager.default.temporaryDirectory.path + "/", 0)
         let menu = NSMenu()
         let app = NSMenu()
@@ -30,17 +48,19 @@ final class Mirror: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
         NSApp.mainMenu = menu
 
         let available = NSScreen.main?.visibleFrame.size ?? NSSize(width: 1280, height: 820)
-        let h = min(700, available.height - 172, (available.width - 90) * 0.70)
-        let size = NSRect(x: 0, y: 0, width: round(h / 0.701), height: h+108)
+        let h = min(700, available.height - 200, (available.width - 90) * 0.70)
+        let size = NSRect(x: 0, y: 0, width: round(h / 0.701), height: h+144)
         window = NSWindow(contentRect: size, styleMask: [.resizable,.titled,.closable,.miniaturizable],
                           backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         window.title = "鸿蒙投屏"
-        window.minSize = NSSize(width: 460, height: 390)
+        window.minSize = NSSize(width: 600, height: 420)
         window.center()
         let content = window.contentView!
-        func button(_ title: String, _ icon: String, _ action: Selector) -> NSButton {
-            let b = NSButton(title: title, target: self, action: action)
+        func button(_ title: String, _ icon: String, _ action: Selector, _ b: NSButton = NSButton()) -> NSButton {
+            b.title = title
+            b.target = self
+            b.action = action
             b.image = NSImage(systemSymbolName: icon, accessibilityDescription: title)
             b.imagePosition = .imageLeading
             b.imageHugsTitle = true
@@ -49,19 +69,37 @@ final class Mirror: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
             return b
         }
         let back = button("返回", "chevron.left", #selector(goBack))
-        back.keyEquivalent = "\u{1b}"
         let home = button("桌面", "house", #selector(goHome))
         let delete = button("退格", "delete.left", #selector(backspace))
         let enter = button("回车", "return", #selector(enterKey))
         enter.toolTip = "模拟手机回车键，部分应用会直接发送消息"
+        _ = button("开启声音", "speaker.wave.2", #selector(toggleAudio), audioButton)
+        _ = button("录屏", "record.circle", #selector(toggleRecording), record)
+        _ = button("连接", "arrow.clockwise", #selector(connectDevice), connect)
+        _ = button("写入手机", "arrow.up.circle", #selector(writeText), writeButton)
+        record.toolTip = "保存到 Mac 的「影片」文件夹。需要声音时，请先连接手机端「投屏音频」。"
+        audioButton.toolTip = "首次开启将通过 HDC 安装已签名的「投屏音频」，需在手机上确认共享系统声音。"
         status.font = .systemFont(ofSize: 12, weight: .medium)
-        status.textColor = .secondaryLabelColor
-        status.alignment = .center
-        status.lineBreakMode = .byTruncatingTail
+        status.lineBreakMode = .byTruncatingMiddle
         status.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        status.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        composer.placeholderString = "先点手机输入框，在这里输入或粘贴，按回车写入。请勿输入密码或验证码"
-        composer.toolTip = "写入时会使用手机剪贴板。敏感信息请直接在手机上输入。"
+        notice.alignment = .center
+        notice.textColor = .white
+        notice.font = .systemFont(ofSize: 15, weight: .medium)
+        notice.maximumNumberOfLines = 5
+        transport.selectedSegment = 0
+        transport.target = self
+        transport.action = #selector(changeTransport)
+        address.placeholderString = "无线调试 IP:端口"
+        address.toolTip = "与 Mac 连接同一 Wi-Fi，填写手机「开发人员选项 → 无线调试」中的地址和端口。"
+        address.target = self
+        address.action = #selector(connectDevice)
+        address.isHidden = true
+        address.widthAnchor.constraint(equalToConstant: 185).isActive = true
+        mode.selectedSegment = 0
+        mode.target = self
+        mode.action = #selector(changeInput)
+        composer.placeholderString = "用 Mac 输入或粘贴，按回车写入手机"
+        composer.toolTip = "文字可能进入手机剪贴板。密码、验证码请直接在手机输入。"
         composer.bezelStyle = .roundedBezel
         composer.controlSize = .large
         composer.usesSingleLineMode = true
@@ -70,119 +108,345 @@ final class Mirror: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
         composer.target = self
         composer.action = #selector(writeText)
         composer.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        composer.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        writeButton.controlSize = .large
-        writeButton.bezelStyle = .rounded
         writeButton.bezelColor = .controlAccentColor
-        writeButton.target = self
-        writeButton.action = #selector(writeText)
-        writeButton.setContentHuggingPriority(.required, for: .horizontal)
+        direct.toolTip = "中文选词或英文键入后直接写入，⌘V 粘贴。回车可能发送消息。请勿输入密码或验证码。"
+        direct.setAccessibilityLabel("直接输入")
+        direct.wantsLayer = true
+        direct.layer?.cornerRadius = 6
+        direct.layer?.borderWidth = 1
+        direct.layer?.borderColor = NSColor.separatorColor.cgColor
+        direct.heightAnchor.constraint(equalToConstant: 30).isActive = true
+        direct.onText = { [weak self] text in self?.inject(text) }
+        direct.onKey = { [weak self] key in
+            switch key {
+            case "enter": self?.enterKey()
+            case "backspace": self?.backspace()
+            default: self?.goBack()
+            }
+        }
+
         let top = NSStackView()
-        top.setViews([back, home], in: .leading)
-        top.setViews([status], in: .center)
-        top.setViews([delete, enter], in: .trailing)
-        let bottom = NSStackView(views: [composer, writeButton])
-        for view in [top, screen, bottom] {
+        top.setViews([transport, address, connect], in: .leading)
+        top.setViews([audioButton, record], in: .trailing)
+        let tools = NSStackView()
+        tools.setViews([back, home], in: .leading)
+        tools.setViews([status], in: .center)
+        tools.setViews([delete, enter], in: .trailing)
+        status.alignment = .center
+        let bottom = NSStackView(views: [mode, direct, composer, writeButton])
+        bottom.distribution = .fill
+        mode.setContentHuggingPriority(.required, for: .horizontal)
+        direct.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        direct.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        for view in [top, tools, screen, bottom, notice] {
             view.translatesAutoresizingMaskIntoConstraints = false
             content.addSubview(view)
         }
-        for row in [top, bottom] {
+        for row in [top, tools, bottom] {
             row.spacing = 8
-            row.detachesHiddenViews = false
+            row.alignment = .centerY
             row.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 14).isActive = true
             row.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -14).isActive = true
         }
         NSLayoutConstraint.activate([
             top.topAnchor.constraint(equalTo: content.topAnchor),
-            top.heightAnchor.constraint(equalToConstant: 48),
+            top.heightAnchor.constraint(equalToConstant: 44),
+            tools.topAnchor.constraint(equalTo: top.bottomAnchor),
+            tools.heightAnchor.constraint(equalToConstant: 40),
             screen.leadingAnchor.constraint(equalTo: content.leadingAnchor),
             screen.trailingAnchor.constraint(equalTo: content.trailingAnchor),
-            screen.topAnchor.constraint(equalTo: top.bottomAnchor),
+            screen.topAnchor.constraint(equalTo: tools.bottomAnchor),
             screen.bottomAnchor.constraint(equalTo: bottom.topAnchor),
             bottom.heightAnchor.constraint(equalToConstant: 60),
-            bottom.bottomAnchor.constraint(equalTo: content.bottomAnchor)
+            bottom.bottomAnchor.constraint(equalTo: content.bottomAnchor),
+            notice.centerXAnchor.constraint(equalTo: screen.centerXAnchor),
+            notice.centerYAnchor.constraint(equalTo: screen.centerYAnchor),
+            notice.widthAnchor.constraint(equalTo: screen.widthAnchor, multiplier: 0.8)
         ])
-        screen.focusComposer = { [weak self] in
-            guard let self = self, self.composer.currentEditor() == nil else { return }
-            self.window.makeFirstResponder(self.composer)
+        screen.focusComposer = { [weak self] in self?.focusInput() }
+        screen.performInput = { [weak self] cmd in
+            self?.direct.flush()
+            self?.direct.clearPending()
+            self?.send(cmd)
         }
-        screen.performInput = { [weak self] cmd in self?.send(cmd) }
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
-        streamFrames()
+        changeInput()
+        connectDevice()
     }
 
-    private func streamFrames() {
-        let frames = Pipe(), errors = Pipe()
-        stream = Process()
-        lifetime = Pipe()
-        stream.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
-        stream.arguments = ["-IB", Bundle.main.path(forResource: "bridge", ofType: "py")!]
-        stream.standardInput = lifetime
-        stream.standardOutput = frames
-        stream.standardError = errors
-        do { try stream.run() }
-        catch { unavailable("无法启动 Python 3，请重新运行安装脚本。"); return }
-        DispatchQueue.global(qos: .userInitiated).async { [self] in
-            let input = frames.fileHandleForReading
-            var line = Data()
-            while line.count < 256 {
-                let part = input.readData(ofLength: 1)
-                if part.isEmpty || part.first == 10 { break }
-                line.append(part)
-            }
-            let device = String(decoding: line, as: UTF8.self)
-            while !device.isEmpty {
-                let header = input.readData(ofLength: 4)
-                guard header.count == 4 else { break }
-                let size = header.reduce(0) { $0 * 256 + Int($1) }
-                guard (1...32_000_000).contains(size) else { break }
-                let bytes = input.readData(ofLength: size)
-                guard bytes.count == size else { break }
-                guard let source = CGImageSourceCreateWithData(bytes as CFData, nil),
-                      let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else { continue }
-                DispatchQueue.main.sync {
-                    self.screen.frameImage = image
-                    if !self.active {
-                        self.serial = device
-                        self.active = true
-                        self.showConnected()
+    private func info(_ text: String, _ color: NSColor = .secondaryLabelColor) {
+        status.stringValue = text
+        status.toolTip = text
+        status.textColor = color
+        notice.stringValue = text
+        notice.isHidden = active
+    }
+
+    private func refresh() {
+        let busy = recorder != nil || finalizing
+        audioButton.title = audio == nil ? "开启声音" : (monitor == nil ? "取消等待" : "关闭声音")
+        audioButton.isEnabled = active && !busy && audio?.stopping != true
+        record.isEnabled = active && !finalizing && (audio == nil || monitor != nil || recorder != nil)
+        record.title = finalizing ? "保存中…" : (recorder == nil ? "录屏" : "停止录屏")
+        record.bezelColor = recorder == nil ? nil : .systemRed
+        connect.title = video == nil ? "连接" : "重新连接"
+        connect.isEnabled = !busy && !quitting && !reconnect && ((video == nil && audio == nil) || active)
+        transport.isEnabled = connect.isEnabled
+        address.isEnabled = connect.isEnabled
+        direct.isEditable = active
+        composer.isEnabled = active
+        writeButton.isEnabled = active && !writing
+        notice.isHidden = active
+    }
+
+    private func connected() {
+        let kind = serial.contains(":") ? "Wi-Fi" : "USB"
+        let audioState = monitor != nil ? " · 声音已连接" : ""
+        info("\(kind) · H.264\(audioState)", .systemGreen)
+    }
+
+    @objc private func changeTransport() {
+        address.isHidden = transport.selectedSegment == 0
+        if address.isHidden && active { focusInput() }
+        if !address.isHidden { window.makeFirstResponder(address) }
+        if !active {
+            info(address.isHidden ? "连接已授权的手机后，点击「连接」。" :
+                 "请在手机开启无线调试，填写 IP 地址和端口，然后点击「连接」。")
+        }
+    }
+
+    @objc private func connectDevice() {
+        guard recorder == nil, !finalizing, !quitting, !reconnect, connect.isEnabled else { return }
+        if transport.selectedSegment == 1 && address.stringValue.trimmingCharacters(in: .whitespaces).isEmpty {
+            info("请填写手机无线调试地址，例如 192.168.1.23:45678。", .systemOrange)
+            window.makeFirstResponder(address)
+            return
+        }
+        if video != nil {
+            reconnect = true
+            stopSession()
+            return
+        }
+        let session = Bridge()
+        video = session
+        refresh()
+        let wireless = transport.selectedSegment == 1
+        info(wireless ? "正在连接 Wi-Fi…" : "正在连接 USB 设备…")
+        do {
+            try session.start(wireless ? [address.stringValue] : [], read: { [self] input in
+                try Bridge.frames(input) { device, frame, image, time in
+                    DispatchQueue.main.sync {
+                        guard !session.stopping, !self.quitting, !self.reconnect, session === self.video else { return }
+                        let first = self.pixel == nil
+                        self.pixel = frame
+                        self.screen.frameImage = image
+                        if first {
+                            self.serial = device
+                            self.refresh()
+                            self.connected()
+                            self.focusInput()
+                        }
+                        do { try self.recorder?.video(frame, at: time) }
+                        catch { self.recordingError(error) }
                     }
                 }
+            }, ended: { [self] error in
+                guard session === video else { return }
+                video = nil
+                clearSession()
+                if !session.stopping && !quitting && !reconnect {
+                    info(error.isEmpty ? "投屏已断开，请重新连接。" : error, .systemOrange)
+                }
+                afterStop()
+            })
+            // A valid SPS header alone does not mean the decoder produced a picture.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 30) { [weak self, weak session] in
+                guard let self = self, let session = session, session === self.video,
+                      !session.stopping, self.pixel == nil else { return }
+                session.stop()
+                self.info("未收到可显示的视频帧，请检查手机并重新连接。", .systemOrange)
             }
-            input.closeFile()
-            self.lifetime.fileHandleForWriting.closeFile()
-            let problem = String(decoding: errors.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            DispatchQueue.main.async {
-                self.unavailable(problem.isEmpty ? "USB 连接已断开，请重新连接并打开应用。" : problem)
-            }
+        } catch {
+            video = nil
+            info("无法启动投屏，请重新安装。", .systemOrange)
+            refresh()
         }
     }
 
-    private func unavailable(_ message: String) {
-        active = false
+    private func clearSession() {
+        direct.clearPending()
+        composer.stringValue = ""
+        writing = false
+        pixel = nil
         screen.frameImage = nil
-        status.stringValue = "未连接"
-        let alert = NSAlert()
-        alert.messageText = "无法继续投屏"
-        alert.informativeText = message
-        alert.addButton(withTitle: "重新连接")
-        alert.addButton(withTitle: "退出")
-        alert.beginSheetModal(for: window) { response in
-            if response == .alertFirstButtonReturn {
-                self.status.stringValue = "正在连接 USB 设备…"
-                self.status.textColor = .secondaryLabelColor
-                self.writing = false
-                self.writeButton.isEnabled = true
-                self.streamFrames()
-            } else { NSApp.terminate(nil) }
+        serial = ""
+        if recorder != nil { finishRecording() }
+        audio?.stop()
+        refresh()
+    }
+
+    private func stopSession() {
+        clearSession()
+        if audio == nil { video?.stop() }
+        info("正在断开…")
+    }
+
+    private func afterStop() {
+        guard audio == nil, video == nil, !finalizing else { return }
+        if quitting { NSApp.reply(toApplicationShouldTerminate: true) }
+        else if reconnect {
+            reconnect = false
+            refresh()
+            connectDevice()
         }
     }
 
-    private func showConnected() {
-        status.stringValue = "USB 已连接"
-        status.textColor = .systemGreen
+    @objc private func toggleAudio() {
+        if let session = audio {
+            session.stop()
+            refresh()
+            return
+        }
+        startAudio()
+    }
+
+    private func startAudio(package: URL? = nil) {
+        guard active, recorder == nil, audio == nil else { return }
+        let session = Bridge()
+        audio = session
+        refresh()
+        info("正在检查并安装音频助手…")
+        do {
+            var arguments = ["--audio", serial]
+            if let package = package { arguments.append(package.path) }
+            try session.start(arguments, read: { [self] input in
+                guard Bridge.line(input) == "READY" else { return }
+                DispatchQueue.main.async {
+                    if !session.stopping {
+                        self.info("请在手机「投屏音频」点击「开始共享」并授权。")
+                    }
+                }
+                while true {
+                    // 20 ms of 48 kHz signed 16-bit stereo per block.
+                    let data = input.readData(ofLength: 3840)
+                    guard data.count == 3840 else { break }
+                    let now = CMClockGetTime(CMClockGetHostTimeClock())
+                    try DispatchQueue.main.sync {
+                        guard session === self.audio, !session.stopping, self.active else { return }
+                        if self.monitor == nil {
+                            self.monitor = try AudioMonitor()
+                            self.refresh()
+                            self.connected()
+                        }
+                        if let time = try self.monitor?.enqueue(data, received: now) {
+                            do { try self.recorder?.audio(data, at: time) }
+                            catch { self.recordingError(error) }
+                        }
+                    }
+                }
+            }, ended: { [self] error in
+                guard session === audio else { return }
+                monitor = nil
+                audio = nil
+                if recorder != nil { finishRecording() }
+                if reconnect || quitting { video?.stop() }
+                else if active {
+                    if session.stopping { connected() }
+                    else if error == "AUDIO_APP_REQUIRED" {
+                        connected()
+                        chooseAudioPackage()
+                    }
+                    else { info(error.isEmpty ? "手机音频已断开。" : "音频：\(error)", .systemOrange) }
+                }
+                refresh()
+                afterStop()
+            })
+        } catch {
+            audio = nil
+            refresh()
+            info("音频启动失败，请重新安装。", .systemOrange)
+        }
+    }
+
+    private func chooseAudioPackage() {
+        let alert = NSAlert()
+        alert.messageText = "首次开启声音需要「投屏音频」"
+        alert.informativeText = "当前 Mac 安装包未附带手机端助手。选择为这台手机签名的 HAP 后，将通过 HDC 自动安装并打开。请仅使用可信来源。取消后仍可无声投屏和录屏。"
+        alert.addButton(withTitle: "选择签名 HAP…")
+        alert.addButton(withTitle: "安装说明")
+        alert.addButton(withTitle: "取消")
+        let source = video
+        alert.beginSheetModal(for: window) { [self] response in
+            if response == .alertFirstButtonReturn {
+                let panel = NSOpenPanel()
+                panel.allowedContentTypes = [UTType(filenameExtension: "hap") ?? .data]
+                panel.prompt = "安装到手机"
+                panel.beginSheetModal(for: window) { result in
+                    if result == .OK, let url = panel.url, source === self.video {
+                        self.startAudio(package: url)
+                    }
+                }
+            } else if response == .alertSecondButtonReturn,
+                      let url = Bundle.main.url(forResource: "音频安装说明", withExtension: "txt") {
+                NSWorkspace.shared.open(url)
+            }
+        }
+    }
+
+    @objc private func toggleRecording() {
+        if recorder != nil { finishRecording(); return }
+        guard let current = pixel, active, !finalizing, audio == nil || monitor != nil else { return }
+        do {
+            let dir = try FileManager.default.url(for: .moviesDirectory, in: .userDomainMask,
+                                                  appropriateFor: nil, create: true)
+            let date = DateFormatter()
+            date.dateFormat = "yyyyMMdd-HHmmss-SSS"
+            let url = dir.appendingPathComponent("鸿蒙投屏-\(date.string(from: Date())).mp4")
+            let writer = try Recorder(url: url, audio: monitor != nil)
+            try writer.video(current, at: CMClockGetTime(CMClockGetHostTimeClock()))
+            recordingURL = url
+            recorder = writer
+            refresh()
+            info(monitor == nil ? "正在录屏 · 无声" : "正在录屏 · 含系统声音", .systemRed)
+        } catch { recordingError(error) }
+    }
+
+    private func finishRecording() {
+        guard let writer = recorder, let url = recordingURL else { return }
+        recorder = nil
+        recordingURL = nil
+        finalizing = true
+        refresh()
+        writer.finish { [self] error in
+            DispatchQueue.main.async {
+                self.finalizing = false
+                self.refresh()
+                if let error = error { self.recordingError(error) }
+                else if self.active { self.info("已存至影片 / \(url.lastPathComponent)") }
+                self.afterStop()
+            }
+        }
+    }
+
+    private func recordingError(_ error: Error) {
+        recorder = nil
+        recordingURL = nil
+        info("录屏失败：\(error.localizedDescription)", .systemOrange)
+        refresh()
+    }
+
+    private func focusInput() {
+        if active { window.makeFirstResponder(liveInput ? direct : composer) }
+    }
+
+    @objc private func changeInput() {
+        direct.flush()
+        direct.clearPending()
+        direct.isHidden = !liveInput
+        composer.isHidden = liveInput
+        writeButton.isHidden = liveInput
+        focusInput()
     }
 
     @objc private func goBack() { send("uitest uiInput keyEvent Back") }
@@ -190,19 +454,29 @@ final class Mirror: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
     @objc private func backspace() { send("uitest uiInput keyEvent 2055") }
     @objc private func enterKey() { send("uitest uiInput keyEvent 2054") }
     @objc private func writeText() {
+        guard active, !writing, !composer.stringValue.isEmpty else { return }
         let text = composer.stringValue
-        guard !writing, active, !text.isEmpty else { return }
-        // Transport as a single quoted argument even for quotes, spaces and shell symbols.
-        let encoded = Data(text.utf8).base64EncodedString()
         writing = true
-        writeButton.isEnabled = false
-        send("uitest uiInput text \"$(echo \(encoded) | base64 -d)\"") { [weak self] success in
+        refresh()
+        inject(text) { [weak self] ok in
             guard let self = self else { return }
             self.writing = false
-            self.writeButton.isEnabled = true
-            if success && self.composer.stringValue == text { self.composer.stringValue = "" }
-            self.window.makeFirstResponder(self.composer)
+            if ok && self.composer.stringValue == text { self.composer.stringValue = "" }
+            self.refresh()
+            self.focusInput()
         }
+    }
+
+    private func inject(_ text: String, completion: ((Bool) -> Void)? = nil) {
+        // Never place user-provided shell syntax in a command. Do not translate a paste into Enter.
+        let plain = String(text.map { $0.isNewline || $0 == "\t" ? " " : $0 })
+        guard !plain.isEmpty, !plain.utf8.contains(0), plain.utf8.count <= 8192 else {
+            info("单次写入限 8192 字节，请分段粘贴。", .systemOrange)
+            completion?(false)
+            return
+        }
+        let encoded = Data(plain.utf8).base64EncodedString()
+        send("uitest uiInput text \"$(echo \(encoded) | base64 -d)\"", completion: completion)
     }
 
     func control(_ control: NSControl, textView: NSTextView, doCommandBy selector: Selector) -> Bool {
@@ -218,11 +492,12 @@ final class Mirror: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
     }
 
     private func send(_ command: String, completion: ((Bool) -> Void)? = nil) {
-        guard active else { NSSound.beep(); return }
+        guard active, let session = video else { NSSound.beep(); return }
         let device = serial
-        let session = stream
         controls.async {
-            guard session.isRunning else { return }
+            guard session.task.isRunning, DispatchQueue.main.sync(execute: {
+                self.active && self.video === session && !self.quitting && !self.reconnect
+            }) else { return }
             let task = Process(), pipe = Pipe()
             task.executableURL = Bundle.main.resourceURL!.appendingPathComponent("tools/hdc")
             task.arguments = ["-t", device, "shell", command]
@@ -242,12 +517,8 @@ final class Mirror: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
             } catch { ok = false }
             let success = ok
             DispatchQueue.main.async {
-                if self.active && session === self.stream {
-                    if success { self.showConnected() }
-                    else {
-                        self.status.stringValue = "操作失败，请检查手机"
-                        self.status.textColor = .systemOrange
-                    }
+                if self.active && session === self.video {
+                    if !success { self.info("操作失败，请检查手机", .systemOrange) }
                     completion?(success)
                 }
             }
@@ -256,8 +527,12 @@ final class Mirror: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
 
-    func applicationWillTerminate(_ note: Notification) {
-        lifetime.fileHandleForWriting.closeFile()
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        if video == nil && audio == nil && !finalizing { return .terminateNow }
+        quitting = true
+        reconnect = false
+        stopSession()
+        return .terminateLater
     }
 }
 
